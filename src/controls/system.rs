@@ -6,22 +6,30 @@ use std::ffi::c_void;
 use std::sync::Once;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
+use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_ListW, CR_SUCCESS,
+};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GENERIC_READ, GENERIC_WRITE, HANDLE, HWND, LPARAM, STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING, WPARAM};
+use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Power::{
-    DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, GetSystemPowerStatus, POWERBROADCAST_SETTING, PowerSettingRegisterNotification, SYSTEM_POWER_STATUS,
+    BATTERY_INFORMATION, BATTERY_QUERY_INFORMATION, BATTERY_STATUS, BATTERY_WAIT_STATUS, BatteryDeviceName, BatteryInformation,
+    DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, GetSystemPowerStatus, IOCTL_BATTERY_QUERY_INFORMATION, IOCTL_BATTERY_QUERY_STATUS,
+    IOCTL_BATTERY_QUERY_TAG, POWERBROADCAST_SETTING, PowerSettingRegisterNotification, SYSTEM_POWER_STATUS,
 };
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SHGetIDListFromObject, SHOpenFolderAndSelectItems, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, DEVICE_NOTIFY_CALLBACK, EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PBT_POWERSETTINGCHANGE, PostMessageW, SW_SHOWNORMAL, WM_CLOSE,
 };
-use windows::core::{BOOL, GUID, HSTRING, w};
-
-use crate::taskmgr::sys::ProcReader;
+use windows::core::{BOOL, GUID, HSTRING, PCWSTR, PWSTR, w};
 
 pub const VK_LWIN: u16 = 0x5B;
 pub const KEYS_CAST: &[u16] = &[VK_LWIN, b'K' as u16];
@@ -64,6 +72,22 @@ pub fn open(target: &str) {
     }
 }
 
+/// Opens the folder `path` is in, with it selected.
+pub fn show_in_folder(path: &str) {
+    let shown = || -> windows::core::Result<()> {
+        unsafe {
+            let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
+            let list = SHGetIDListFromObject(&item)?;
+            let done = SHOpenFolderAndSelectItems(list, None, 0);
+            CoTaskMemFree(Some(list as *const _));
+            done
+        }
+    };
+    if let Err(e) = shown() {
+        crate::log::debug(&format!("showing a file in its folder failed: {e}"));
+    }
+}
+
 /// (percent, charging) from GetSystemPowerStatus fields; None without a battery.
 pub fn battery_from(flag: u8, percent: u8, ac_line: u8) -> Option<(u8, bool)> {
     if flag & NO_BATTERY != 0 || percent == UNKNOWN_PERCENT {
@@ -76,6 +100,133 @@ pub fn battery() -> Option<(u8, bool)> {
     let mut s = SYSTEM_POWER_STATUS::default();
     unsafe { GetSystemPowerStatus(&mut s) }.ok()?;
     battery_from(s.BatteryFlag, s.BatteryLifePercent, s.ACLineStatus)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExtraBattery {
+    pub name: String,
+    pub percent: u8,
+}
+
+const GUID_DEVINTERFACE_BATTERY: GUID = GUID::from_u128(0x72631e54_78a4_11d0_bcf7_00aa00b7b32a);
+
+/// Reads battery percentages from non-ACPI Windows Battery interfaces
+/// (e.g. USB/2.4GHz HID peripherals that implement Windows HID Battery).
+pub fn extra_batteries() -> Vec<ExtraBattery> {
+    let paths = unsafe {
+        let mut len = 0u32;
+        if CM_Get_Device_Interface_List_SizeW(&mut len, &GUID_DEVINTERFACE_BATTERY, PCWSTR::null(), CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS
+            || len <= 1
+        {
+            return Vec::new();
+        }
+        let mut buf = vec![0u16; len as usize];
+        if CM_Get_Device_Interface_ListW(&GUID_DEVINTERFACE_BATTERY, PCWSTR::null(), &mut buf, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS {
+            return Vec::new();
+        }
+        buf.split(|c| *c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect::<Vec<_>>()
+    };
+    let mut out = Vec::new();
+    for path in paths {
+        let lower = path.to_ascii_lowercase();
+        if lower.contains("acpi#pnp0c0a") {
+            continue;
+        }
+        if let Some(b) = read_hid_battery(&path) {
+            out.push(b);
+        }
+    }
+    out
+}
+
+fn read_hid_battery(path: &str) -> Option<ExtraBattery> {
+    unsafe {
+        let h = CreateFileW(
+            &HSTRING::from(path),
+            (GENERIC_READ | GENERIC_WRITE).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        .ok()?;
+        let res = (|| -> Option<ExtraBattery> {
+            let wait = 0u32;
+            let mut tag = 0u32;
+            let mut ret = 0u32;
+            DeviceIoControl(
+                h,
+                IOCTL_BATTERY_QUERY_TAG,
+                Some((&wait as *const u32).cast()),
+                size_of::<u32>() as u32,
+                Some((&mut tag as *mut u32).cast()),
+                size_of::<u32>() as u32,
+                Some(&mut ret),
+                None,
+            )
+            .ok()?;
+            if tag == 0 {
+                return None;
+            }
+            let bqi_info = BATTERY_QUERY_INFORMATION { BatteryTag: tag, InformationLevel: BatteryInformation, AtRate: 0 };
+            let mut info = BATTERY_INFORMATION::default();
+            DeviceIoControl(
+                h,
+                IOCTL_BATTERY_QUERY_INFORMATION,
+                Some((&bqi_info as *const BATTERY_QUERY_INFORMATION).cast()),
+                size_of::<BATTERY_QUERY_INFORMATION>() as u32,
+                Some((&mut info as *mut BATTERY_INFORMATION).cast()),
+                size_of::<BATTERY_INFORMATION>() as u32,
+                Some(&mut ret),
+                None,
+            )
+            .ok()?;
+            if info.FullChargedCapacity == 0 || info.FullChargedCapacity == u32::MAX {
+                return None;
+            }
+            let bws = BATTERY_WAIT_STATUS { BatteryTag: tag, ..Default::default() };
+            let mut status = BATTERY_STATUS::default();
+            DeviceIoControl(
+                h,
+                IOCTL_BATTERY_QUERY_STATUS,
+                Some((&bws as *const BATTERY_WAIT_STATUS).cast()),
+                size_of::<BATTERY_WAIT_STATUS>() as u32,
+                Some((&mut status as *mut BATTERY_STATUS).cast()),
+                size_of::<BATTERY_STATUS>() as u32,
+                Some(&mut ret),
+                None,
+            )
+            .ok()?;
+            if status.Capacity == u32::MAX {
+                return None;
+            }
+            let percent = ((u64::from(status.Capacity) * 100) / u64::from(info.FullChargedCapacity)).min(100) as u8;
+            let bqi_name = BATTERY_QUERY_INFORMATION { BatteryTag: tag, InformationLevel: BatteryDeviceName, AtRate: 0 };
+            let mut name_buf = [0u16; 128];
+            let name = if DeviceIoControl(
+                h,
+                IOCTL_BATTERY_QUERY_INFORMATION,
+                Some((&bqi_name as *const BATTERY_QUERY_INFORMATION).cast()),
+                size_of::<BATTERY_QUERY_INFORMATION>() as u32,
+                Some(name_buf.as_mut_ptr().cast()),
+                size_of_val(&name_buf) as u32,
+                Some(&mut ret),
+                None,
+            )
+            .is_ok()
+            {
+                let end = name_buf.iter().position(|c| *c == 0).unwrap_or((ret as usize / 2).min(name_buf.len()));
+                let s = String::from_utf16_lossy(&name_buf[..end]).trim().to_string();
+                if s.is_empty() { "Thiết bị HID".into() } else { s }
+            } else {
+                "Thiết bị HID".into()
+            };
+            Some(ExtraBattery { name, percent })
+        })();
+        let _ = CloseHandle(h);
+        res
+    }
 }
 
 /// GUID_ENERGY_SAVER_STATUS: 0 off, 1 standard, 2 high savings.
@@ -144,8 +295,112 @@ pub fn set_energy_saver(on: bool) -> Result<(), String> {
     publish_wnf(WNF_ENERGY_SAVER_OVERRIDE, &saver_override(on).to_le_bytes())
 }
 
+#[repr(C)]
+struct SpiHead {
+    next_entry_offset: u32,
+    number_of_threads: u32,
+    working_set_private_size: i64,
+    hard_fault_count: u32,
+    number_of_threads_high_watermark: u32,
+    cycle_time: u64,
+    create_time: i64,
+    user_time: i64,
+    kernel_time: i64,
+    image_name: UNICODE_STRING,
+    base_priority: i32,
+    unique_process_id: usize,
+}
+const _: () = assert!(std::mem::offset_of!(SpiHead, image_name) == 56);
+const _: () = assert!(std::mem::offset_of!(SpiHead, unique_process_id) == 80);
+
+pub struct ProcEntry {
+    pub pid: u32,
+    pub image: String,
+}
+
+/// Reusable buffer for listing running processes (one syscall per read).
+#[derive(Default)]
+pub struct ProcReader {
+    buf: Vec<u64>,
+}
+
+impl ProcReader {
+    /// Every running process except the System Idle Process (pid 0).
+    pub fn read(&mut self) -> Vec<ProcEntry> {
+        if self.buf.is_empty() {
+            self.buf = vec![0; 64 * 1024];
+        }
+        loop {
+            let bytes = (self.buf.len() * 8) as u32;
+            let mut needed = 0u32;
+            let st = unsafe { NtQuerySystemInformation(SystemProcessInformation, self.buf.as_mut_ptr().cast(), bytes, &mut needed) };
+            if st == STATUS_INFO_LENGTH_MISMATCH {
+                self.buf = vec![0; (needed as usize + 64 * 1024) / 8];
+                continue;
+            }
+            if st.is_err() {
+                return Vec::new();
+            }
+            return unsafe { parse_spi(self.buf.as_ptr().cast(), bytes as usize) };
+        }
+    }
+}
+
+unsafe fn parse_spi(base: *const u8, len: usize) -> Vec<ProcEntry> {
+    let mut out = Vec::with_capacity(400);
+    let mut off = 0usize;
+    loop {
+        if off + size_of::<SpiHead>() > len {
+            break;
+        }
+        let e = unsafe { &*(base.add(off) as *const SpiHead) };
+        let pid = e.unique_process_id as u32;
+        if pid != 0 {
+            let name = &e.image_name;
+            let image = if name.Buffer.is_null() || name.Length == 0 {
+                if pid == 4 { "System".to_string() } else { String::new() }
+            } else {
+                let s = unsafe { std::slice::from_raw_parts(name.Buffer.0, name.Length as usize / 2) };
+                String::from_utf16_lossy(s)
+            };
+            out.push(ProcEntry { pid, image });
+        }
+        if e.next_entry_offset == 0 {
+            break;
+        }
+        off += e.next_entry_offset as usize;
+    }
+    out
+}
+
 fn pids_of(exe: &str, procs: &mut ProcReader) -> Vec<u32> {
-    procs.read().into_iter().filter(|p| p.image.eq_ignore_ascii_case(exe)).map(|p| p.id.pid).collect()
+    procs.read().into_iter().filter(|p| p.image.eq_ignore_ascii_case(exe)).map(|p| p.pid).collect()
+}
+
+/// Full Win32 path of a process's exe (None for protected processes).
+pub fn exe_path(pid: u32) -> Option<String> {
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let r = unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) };
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    r.ok()?;
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+/// True when we are denied PROCESS_TERMINATE (elevated or another user).
+pub fn needs_admin(pid: u32) -> bool {
+    match unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
+        Ok(h) => {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            false
+        }
+        Err(e) => e.code() == ERROR_ACCESS_DENIED.to_hresult(),
+    }
 }
 
 pub fn live_captions(procs: &mut ProcReader) -> bool {

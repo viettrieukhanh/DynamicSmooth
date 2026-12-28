@@ -5,12 +5,14 @@ use std::io::Read;
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows::Win32::Globalization::{ENUM_DATE_FORMATS_FLAGS, GetDateFormatEx};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN};
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows::core::{PCWSTR, w};
 
-use crate::calendar::dates::Day;
 use crate::log;
 use crate::render::picture;
-use crate::search::split_path;
 use crate::taskbar::icons::{icon_pixels, thumbnail_pixels};
 
 /// The longest side a picture is kept at (px), and an icon's.
@@ -127,23 +129,37 @@ fn icon_body(path: &str) -> Body {
 
 /// The day a file was last changed, in the user's language.
 fn changed(m: &Metadata) -> Option<String> {
-    Day::of_file_time(m.last_write_time()).map(|d| d.text("d MMM yyyy"))
+    let t = m.last_write_time();
+    let ft = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        FileTimeToSystemTime(&ft, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+        let mut buf = [0u16; 96];
+        let n = GetDateFormatEx(PCWSTR::null(), ENUM_DATE_FORMATS_FLAGS(0), Some(&local), w!("d MMM yyyy"), Some(&mut buf), PCWSTR::null());
+        Some(String::from_utf16_lossy(&buf[..usize::try_from(n).unwrap_or(0).saturating_sub(1).min(buf.len())]))
+    }
 }
 
 fn folder_fact(path: &str) -> String {
     match std::fs::read_dir(path).map(|d| d.take(10_000).count()) {
-        Ok(1) => "Folder with 1 item".into(),
-        Ok(10_000) => "Folder with 10,000 items or more".into(),
-        Ok(n) => format!("Folder with {n} items"),
-        Err(_) => "Folder".into(),
+        Ok(1) => "Thư mục có 1 mục".into(),
+        Ok(10_000) => "Thư mục có 10.000 mục trở lên".into(),
+        Ok(n) => format!("Thư mục có {n} mục"),
+        Err(_) => "Thư mục".into(),
     }
+}
+
+/// A path's last part, and the folder it is in.
+fn split_path(path: &str) -> (&str, &str) {
+    path.rsplit_once('\\').map_or((path, ""), |(dir, name)| (name, dir))
 }
 
 /// Reads what there is to show of `path`.
 pub fn load(path: &str) -> Loaded {
     let name = Some(split_path(path.trim_end_matches('\\')).0).filter(|n| !n.is_empty()).unwrap_or(path).to_string();
     let Ok(m) = std::fs::metadata(path) else {
-        return Loaded { path: path.into(), name, facts: "Can't be read".into(), body: other_body(path) };
+        return Loaded { path: path.into(), name, facts: "Không thể đọc".into(), body: other_body(path) };
     };
     let mut facts = Vec::new();
     let body = if m.is_dir() {
@@ -151,7 +167,7 @@ pub fn load(path: &str) -> Loaded {
         other_body(path)
     } else if elsewhere(m.file_attributes()) {
         facts.push(size_text(m.len()));
-        facts.push("not on this PC yet".into());
+        facts.push("chưa có trên máy này".into());
         // Asking for its thumbnail could download it.
         icon_body(path)
     } else {
@@ -219,7 +235,7 @@ mod tests {
         assert_eq!(l.name, "note.txt");
         assert!(l.facts.starts_with("7 bytes  ·  "), "{}", l.facts);
         assert!(matches!(&l.body, Body::Text(t) if t == "one\ntwo"));
-        assert!(load(&dir.to_string_lossy()).facts.starts_with("Folder with 1 item"));
+        assert!(load(&dir.to_string_lossy()).facts.starts_with("Thư mục có 1 mục"));
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_dir(&dir);
     }

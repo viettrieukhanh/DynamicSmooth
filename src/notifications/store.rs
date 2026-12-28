@@ -10,6 +10,7 @@ pub struct NotifItem {
     pub title: String,
     pub body: String,
     pub at_ms: i64,
+    pub avatar: Option<String>,
 }
 
 #[derive(Default)]
@@ -75,12 +76,59 @@ pub fn is_muted(app: &str, muted: &[String]) -> bool {
     muted.iter().any(|m| m.eq_ignore_ascii_case(app))
 }
 
+fn exe_stem(exe: &str) -> &str {
+    let file = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
+    file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file)
+}
+
+/// Picks the best matching taskbar window for a notification or agent alert,
+/// preserving Z-order when multiple windows score equally.
+pub fn pick_target_hwnd(windows: &[crate::taskbar::tasks::TaskWindow], aumid: &str, app: &str, hint: &str) -> Option<isize> {
+    let aumid_lc = aumid.trim().to_ascii_lowercase();
+    let app_lc = app.trim().to_ascii_lowercase();
+    let hint_lc = hint.trim().to_ascii_lowercase();
+
+    let mut best: Option<(u32, isize)> = None;
+    for w in windows {
+        let stem_lc = exe_stem(&w.exe).to_ascii_lowercase();
+        let title_lc = w.title.to_ascii_lowercase();
+        let w_aumid = w.aumid.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+
+        let app_score = if !aumid_lc.is_empty() && !w_aumid.is_empty() && w_aumid == aumid_lc {
+            100
+        } else if !aumid_lc.is_empty() && stem_lc.len() >= 3 && aumid_lc.contains(&stem_lc) {
+            80
+        } else if !app_lc.is_empty() && !stem_lc.is_empty() && stem_lc == app_lc {
+            75
+        } else if !app_lc.is_empty()
+            && stem_lc.len() >= 3
+            && app_lc.len() >= 3
+            && (app_lc.contains(&stem_lc) || stem_lc.contains(&app_lc))
+        {
+            60
+        } else if app_lc.len() >= 3 && title_lc.contains(&app_lc) {
+            40
+        } else {
+            0
+        };
+        if app_score == 0 {
+            continue;
+        }
+        let hint_score = if hint_lc.len() >= 2 && title_lc.contains(&hint_lc) { 30 } else { 0 };
+        let total = app_score + hint_score;
+        if best.is_none_or(|(b, _)| total > b) {
+            best = Some((total, w.hwnd));
+        }
+    }
+    best.map(|(_, h)| h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn n(id: u32, app: &str, at: i64) -> NotifItem {
-        NotifItem { id, aumid: format!("{app}.id"), app: app.into(), title: format!("t{id}"), body: String::new(), at_ms: at }
+        NotifItem { id, aumid: format!("{app}.id"), app: app.into(), title: format!("t{id}"), body: String::new(), at_ms: at, avatar: None }
     }
 
     #[test]
@@ -134,5 +182,20 @@ mod tests {
         let muted = ["WhatsApp".to_string()];
         assert!(is_muted("whatsapp", &muted));
         assert!(!is_muted("WhatsApp Beta", &muted));
+    }
+
+    #[test]
+    fn picks_matching_window_by_aumid_exe_and_hint() {
+        use crate::taskbar::tasks::TaskWindow;
+        let wins = vec![
+            TaskWindow { hwnd: 10, title: "OtherRepo - Antigravity".into(), aumid: None, exe: r"C:\Apps\Antigravity.exe".into() },
+            TaskWindow { hwnd: 20, title: "DATN - Antigravity".into(), aumid: None, exe: r"C:\Apps\Antigravity.exe".into() },
+            TaskWindow { hwnd: 30, title: "Zalo".into(), aumid: None, exe: r"C:\Apps\Zalo.exe".into() },
+            TaskWindow { hwnd: 40, title: "Inbox - Mail".into(), aumid: Some("Microsoft.Mail".into()), exe: String::new() },
+        ];
+        assert_eq!(pick_target_hwnd(&wins, "", "Antigravity", "DATN"), Some(20));
+        assert_eq!(pick_target_hwnd(&wins, "Zalo.Desktop", "Zalo", "Tin nhắn mới"), Some(30));
+        assert_eq!(pick_target_hwnd(&wins, "Microsoft.Mail", "Mail", "Hello"), Some(40));
+        assert_eq!(pick_target_hwnd(&wins, "", "Telegram", "Hi"), None);
     }
 }

@@ -29,13 +29,16 @@ use windows::core::{BOOL, PCWSTR, Result, w};
 use super::geometry::{self, Side};
 use super::hide::{self, Hiding, Place};
 use super::drop;
-use super::layout::{BUTTON_W, Contents, DockParts, layout_dock};
+use super::layout::{BUTTON_W, Contents, DockParts, layout_dock_split};
+#[cfg(test)]
+use super::layout::layout_dock;
 use super::lens::{GROWTH, Lens};
 use crate::config::{BarShape, Rgba, TaskbarCfg, Theme};
+use crate::controls::network::NetworkStatus;
 use crate::controls::panel::{battery_color, battery_glyph};
 use crate::layout::{RectF, RectI};
 use crate::log;
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
+use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_OR, SetWindowRgn};
 use crate::monitors::MonitorInfo;
 use crate::render::device::RenderDevice;
 use crate::render::island::IslandVisual;
@@ -46,6 +49,7 @@ pub const CLASS: PCWSTR = w!("PixelPerchBar");
 
 /// The dock's corner radius (DIP).
 const DOCK_RADIUS: f32 = 14.0;
+const DOCK_RADIUS_ISLAND: f32 = 16.0;
 /// A notch dock's curved shoulders where it meets the screen edge (DIP).
 const SHOULDER: f32 = 10.0;
 
@@ -67,12 +71,15 @@ const LOGO_GAP: f32 = 1.5;
 const HIGHLIGHT: f32 = 28.0;
 const HIGHLIGHT_EDGE: f32 = 4.0;
 const HIGHLIGHT_APART: f32 = 4.0;
-const HIGHLIGHT_RADIUS: f32 = 7.0;
+const HIGHLIGHT_RADIUS: f32 = 10.0;
 /// The battery's and clock's highlight: this far inside their cell (DIP).
 const WIDE_INSET: f32 = 3.0;
 const HOVER_ALPHA: u8 = 0x1A;
 /// The glass's lit rim, on the side facing the middle of the screen.
 const RIM: Rgba = Rgba(0xFF, 0xFF, 0xFF, 0x1A);
+const AMBER_FLASH: Rgba = Rgba(0xFF, 0xA5, 0x26, 0x58);
+const AMBER_PILL: Rgba = Rgba(0xFF, 0xA5, 0x26, 0xFF);
+const PRESS_SQUASH: f32 = 0.86;
 const LINE_H: f32 = 16.0;
 const TEXT_SIZE: f32 = 12.0;
 const BATTERY_ICON: f32 = 16.0;
@@ -105,6 +112,7 @@ const ZOOM_MIN: f32 = 1.02;
 const GLYPH_MIC: char = '\u{E720}';
 const GLYPH_MIC_OFF: char = '\u{EC54}';
 const MIC_ICON: f32 = 15.0;
+const NET_ICON: f32 = 15.0;
 const MUTED: Rgba = Rgba(0xFF, 0x6B, 0x6B, 0xFF);
 const GLYPH_MORE: char = '\u{E712}';
 const GLYPH_SEARCH: char = '\u{E721}';
@@ -120,6 +128,7 @@ pub enum BarHit {
     Tray(usize),
     Chevron,
     Mic,
+    Network,
     Battery,
     Clock,
     /// The strip that shows the desktop.
@@ -140,10 +149,13 @@ pub struct BarScene {
     pub clock: Option<(String, String)>,
     pub accent: Rgba,
     pub hover: Option<BarHit>,
+    pub pressed: Option<BarHit>,
     /// With the button for Windows' search.
     pub search: bool,
     /// `None` on a PC without one, or when its button is off.
     pub mic: Option<Mic>,
+    /// Active network status, when its button is on.
+    pub network: Option<NetworkStatus>,
     /// (percent, charging); `None` on a PC without a battery.
     pub battery: Option<(u8, bool)>,
     /// Every app, pinned ones first. Those that don't fit go under "more".
@@ -169,6 +181,8 @@ pub struct TaskCell {
     pub active: bool,
     /// One of its windows asks for attention.
     pub flashing: bool,
+    /// Vertical/inward launch hop offset (DIP).
+    pub hop: f32,
 }
 
 pub struct Bar {
@@ -333,6 +347,11 @@ impl Bar {
         };
         let mut visual = visual;
         visual.set_pace(cfg.speed.pace());
+        visual.set_motion_style(super::motion_style());
+        if hang.is_none() {
+            visual.enable_multi_island()?;
+            let _ = visual.enable_shadow(dev, mon.scale, &Theme::default());
+        }
         // From here, Drop destroys the window.
         let mut bar = Bar {
             hwnd,
@@ -386,8 +405,79 @@ impl Bar {
         geometry::dock_rect(self.area, self.monitor.scale, self.thick + swell, self.gap, self.dock_len(len), self.side)
     }
 
+    fn radius_dip(&self) -> f32 {
+        if self.hang.is_none() {
+            DOCK_RADIUS_ISLAND.min((self.thick + rest_swell()) / 2.0)
+        } else {
+            DOCK_RADIUS
+        }
+    }
+
     fn radius_px(&self) -> f32 {
-        DOCK_RADIUS * self.monitor.scale
+        self.radius_dip() * self.monitor.scale
+    }
+
+    fn island_panes(&self, dock: RectI, win: RectI) -> Vec<(Vector2, Vector2, f32)> {
+        self.island_panes_from(&self.parts.islands, dock, win)
+    }
+
+    fn island_panes_from(&self, islands: &[RectF], dock: RectI, win: RectI) -> Vec<(Vector2, Vector2, f32)> {
+        let r = self.radius_px();
+        if self.hang.is_some() || islands.is_empty() {
+            return vec![(size_of_rect(dock), offset_in(dock, win), r)];
+        }
+        let s = self.monitor.scale;
+        let base_off = offset_in(dock, win);
+        let ox = islands[0].x;
+        let oy = islands[0].y;
+        islands
+            .iter()
+            .map(|isle| {
+                let size = Vector2 { x: (isle.w * s).round(), y: (isle.h * s).round() };
+                let off = Vector2 { x: base_off.x + ((isle.x - ox) * s).round(), y: base_off.y + ((isle.y - oy) * s).round() };
+                (size, off, r)
+            })
+            .collect()
+    }
+
+    fn set_visual_panes(&mut self, dock: RectI, animate: bool) -> Result<()> {
+        if self.hang.is_some() {
+            let (r, sh) = (self.radius_px(), self.shoulder_px());
+            return self.visual.set_shape(size_of_rect(dock), offset_in(dock, self.rect), r, self.hang, sh, animate);
+        }
+        let panes = self.island_panes(dock, self.rect);
+        self.visual.set_islands(&panes, animate)
+    }
+
+    fn clip_islands(&mut self, dock: RectI) {
+        if self.hang.is_some() || self.hiding.place() != Place::Out || self.parts.islands.is_empty() {
+            return;
+        }
+        let panes = self.island_panes(dock, self.rect);
+        if panes.is_empty() {
+            return;
+        }
+        self.clipped = Some(dock);
+        unsafe {
+            let make = |(sz, off, _rad): &(Vector2, Vector2, f32)| {
+                CreateRectRgn(
+                    off.x.floor() as i32,
+                    off.y.floor() as i32,
+                    (off.x + sz.x).ceil() as i32,
+                    (off.y + sz.y).ceil() as i32,
+                )
+            };
+            let combined = make(&panes[0]);
+            for pane in &panes[1..] {
+                let next = make(pane);
+                let _ = CombineRgn(Some(combined), Some(combined), Some(next), RGN_OR);
+                let _ = DeleteObject(next.into());
+            }
+            if SetWindowRgn(self.hwnd, Some(combined), true) == 0 {
+                let _ = DeleteObject(combined.into());
+                log::debug("taskbar island region failed");
+            }
+        }
     }
 
     /// The notch's shoulder width at each end (DIP); 0 for an island.
@@ -418,6 +508,11 @@ impl Bar {
         let show = if place == Place::Gone { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW };
         unsafe { SetWindowPos(self.hwnd, Some(HWND_TOPMOST), r.left, r.top, r.width(), r.height(), SWP_NOACTIVATE | show)? };
         self.clip(None);
+        if self.hang.is_none() {
+            let pad = self.visual.shadow_reach_px();
+            let show_sh = self.hiding.place() == Place::Out;
+            let _ = self.visual.sync_shadow(r, self.area.expand(pad), show_sh);
+        }
         Ok(())
     }
 
@@ -444,9 +539,12 @@ impl Bar {
         }
         self.dock = Some(dock);
         self.shrinking = false;
-        let (r, sh) = (self.radius_px(), self.shoulder_px());
-        self.visual.set_shape(size_of_rect(dock), offset_in(dock, self.rect), r, self.hang, sh, false)?;
-        self.clip(Some(dock));
+        self.set_visual_panes(dock, false)?;
+        if self.hang.is_none() {
+            self.clip_islands(dock);
+        } else {
+            self.clip(Some(dock));
+        }
         Ok(())
     }
 
@@ -513,29 +611,39 @@ impl Bar {
         self.dock = Some(dock);
         self.shrinking = false;
         self.set_window(dock)?;
-        let (r, sh) = (self.radius_px(), self.shoulder_px());
-        self.visual.set_shape(size_of_rect(dock), ZERO, r, self.hang, sh, false)
+        self.set_visual_panes(dock, false)?;
+        if self.hang.is_none() {
+            self.clip_islands(dock);
+        }
+        Ok(())
     }
 
     /// Springs the dock to `dock` (see the module notes).
-    fn spring_to(&mut self, dock: RectI) -> Result<()> {
+    fn spring_to(&mut self, dock: RectI, old_islands: &[RectF]) -> Result<()> {
         let Some(old) = self.dock else { return self.jump_to(dock) };
         if old == dock {
             return Ok(());
         }
         self.dock = Some(dock);
-        let (r, hang, sh) = (self.radius_px(), self.hang, self.shoulder_px());
         if contains(self.rect, dock) {
             self.shrinking = true;
             // Growing back inside a window kept larger: all of it again.
             self.clip(None);
-            return self.visual.set_shape(size_of_rect(dock), offset_in(dock, self.rect), r, hang, sh, true);
+            return self.set_visual_panes(dock, true);
         }
         // Growing: the glass starts where it was, inside the new window.
         self.shrinking = false;
-        self.visual.set_shape(size_of_rect(old), offset_in(old, dock), r, hang, sh, false)?;
+        if self.hang.is_some() {
+            let (r, hang, sh) = (self.radius_px(), self.hang, self.shoulder_px());
+            self.visual.set_shape(size_of_rect(old), offset_in(old, dock), r, hang, sh, false)?;
+            self.set_window(dock)?;
+            return self.visual.set_shape(size_of_rect(dock), ZERO, r, hang, sh, true);
+        }
+        let old_panes = self.island_panes_from(old_islands, old, dock);
+        self.visual.set_islands(&old_panes, false)?;
         self.set_window(dock)?;
-        self.visual.set_shape(size_of_rect(dock), ZERO, r, hang, sh, true)
+        self.shrinking = true;
+        self.set_visual_panes(dock, true)
     }
 
     /// After a shrink's animation: the window follows the dock. Returns
@@ -579,24 +687,32 @@ impl Bar {
             chevron: scene.chevron.is_some(),
             search: scene.search,
             mic: scene.mic.is_some(),
+            network: scene.network.is_some(),
             battery: scene.battery.is_some(),
             clock: scene.clock.is_some(),
             desktop: scene.desktop,
         };
         let swell = rest_swell() + bump(&self.lens);
-        let parts = layout_dock(self.thick + swell, span, vertical, contents, BUTTON_W * self.icons);
+        let parts = layout_dock_split(self.thick + swell, span, vertical, contents, BUTTON_W * self.icons, self.hang.is_none());
         let dock = self.dock_for(parts.len, swell);
         let rest = self.dock_for(parts.len, rest_swell());
         self.rest = Some(rest);
-        let swollen = !self.lens.at_rest() || self.dock.is_some_and(|d| across(d, vertical) != across(rest, vertical));
-        let res = if swollen { self.swell_to(dock, parts.len) } else { self.spring_to(dock) };
-        if let Err(e) = res {
-            log::debug(&format!("taskbar resize failed: {e}"));
-        }
-        // Into window coordinates: the window can be larger than the dock.
+        let old_islands = self.parts.islands.clone();
+        // Store window-relative parts first so `island_panes` knows the split geometry.
         let at = offset_in(dock, self.rect);
         self.laid = self.rect;
         let (dx, dy) = self.body_start();
+        self.parts = parts.moved(at.x / s + dx, at.y / s + dy);
+        self.hits = hits_of(&self.parts);
+
+        let swollen = !self.lens.at_rest() || self.dock.is_some_and(|d| across(d, vertical) != across(rest, vertical));
+        let res = if swollen { self.swell_to(dock, parts.len) } else { self.spring_to(dock, &old_islands) };
+        if let Err(e) = res {
+            log::debug(&format!("taskbar resize failed: {e}"));
+        }
+        // Re-align parts in case `self.rect` moved during `spring_to`/`swell_to`.
+        let at = offset_in(dock, self.rect);
+        self.laid = self.rect;
         self.parts = parts.moved(at.x / s + dx, at.y / s + dy);
         self.hits = hits_of(&self.parts);
     }
@@ -615,8 +731,8 @@ impl Bar {
         } else {
             self.clip(None);
         }
-        let (r, sh) = (self.radius_px(), self.shoulder_px());
-        self.visual.set_shape(size_of_rect(dock), offset_in(dock, window), r, self.hang, sh, false)
+        self.set_visual_panes(dock, false)?;
+        Ok(())
     }
 
     /// Paints the last scene again, where everything already is.
@@ -631,7 +747,7 @@ impl Bar {
             w: dock.width() as f32 / s - 2.0 * dx,
             h: dock.height() as f32 / s - 2.0 * dy,
         };
-        let look = Look { theme, side: self.side, lens: self.lens, hair: 1.0 / s, icons: self.icons };
+        let look = Look { theme, side: self.side, lens: self.lens, hair: 1.0 / s, icons: self.icons, floating: self.hang.is_none(), radius: self.radius_dip() };
         let res = draw_on(self.visual.content_surface(), &dev.dwrite, text, theme, s, |p| paint(p, &self.parts, body, scene, &look));
         if let Err(e) = res {
             log::debug(&format!("taskbar draw failed: {e}"));
@@ -663,6 +779,33 @@ impl Bar {
         if let Err(e) = self.visual.set_highlight(cell, HIGHLIGHT_RADIUS * s, c) {
             log::debug(&format!("taskbar hover failed: {e}"));
         }
+    }
+
+    /// Triggers a radial click bloom on `hit` at client `(x_px, y_px)`.
+    pub fn bloom_hit(&mut self, hit: BarHit, x_px: i32, y_px: i32, theme: &Theme) {
+        let Some((r, _)) = self.hits.iter().find(|(_, h)| *h == hit) else { return };
+        let s = self.monitor.scale;
+        let rect_px = RectF { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s };
+        let col = Rgba(theme.text.0, theme.text.1, theme.text.2, 0x2E);
+        let _ = self.visual.bloom(rect_px, HIGHLIGHT_RADIUS * s, (x_px as f32, y_px as f32), col);
+    }
+
+    /// Subtle lift toward screen centre when hovered in floating island mode.
+    pub fn set_lift(&mut self, on: bool) {
+        if self.hang.is_some() {
+            let _ = self.visual.lift(0.0);
+            return;
+        }
+        let dy = if !on {
+            0.0
+        } else {
+            match self.side {
+                Side::Bottom => -2.0 * self.monitor.scale,
+                Side::Top => 2.0 * self.monitor.scale,
+                Side::Left | Side::Right => 0.0,
+            }
+        };
+        let _ = self.visual.lift(dy);
     }
 
     /// What is under a client point (physical px).
@@ -748,6 +891,7 @@ fn hits_of(p: &DockParts) -> Vec<(RectF, BarHit)> {
     v.extend(p.chevron.map(|r| (r, BarHit::Chevron)));
     v.extend(p.tray.iter().enumerate().map(|(i, r)| (*r, BarHit::Tray(i))));
     v.extend(p.mic.map(|r| (r, BarHit::Mic)));
+    v.extend(p.network.map(|r| (r, BarHit::Network)));
     v.extend(p.battery.map(|r| (r, BarHit::Battery)));
     v.extend(p.clock.map(|r| (r, BarHit::Clock)));
     v.extend(p.desktop.map(|r| (r, BarHit::Desktop)));
@@ -792,6 +936,8 @@ struct Look<'a> {
     hair: f32,
     /// The icon size chosen (see `icon_scale`).
     icons: f32,
+    floating: bool,
+    radius: f32,
 }
 
 impl Look<'_> {
@@ -804,16 +950,19 @@ impl Look<'_> {
 
 fn paint(p: &mut Painter, parts: &DockParts, body: RectF, scene: &BarScene, look: &Look) {
     let (theme, side, hair) = (look.theme, look.side, look.hair);
-    // The glass catches the light on the side facing the middle of the
-    // screen; the light follows the corners round and dies away there.
-    let (lit, dark) = (rim_point(body, 0.0, 0.0, side), rim_point(body, DOCK_RADIUS, 0.0, side));
-    p.fading_stroke(&rim_path(body, DOCK_RADIUS, hair / 2.0, side), hair, RIM, lit, dark);
-    windows_logo(p, parts.start, scene.accent, look.zoom(parts.start));
-    if let Some(cell) = parts.search {
-        p.icon(GLYPH_SEARCH, cell, SEARCH_ICON * look.zoom(cell), theme.text);
+    if !look.floating {
+        // The glass catches the light on the side facing the middle of the
+        // screen; the light follows the corners round and dies away there.
+        let (lit, dark) = (rim_point(body, 0.0, 0.0, side), rim_point(body, DOCK_RADIUS, 0.0, side));
+        p.fading_stroke(&rim_path(body, DOCK_RADIUS, hair / 2.0, side), hair, RIM, lit, dark);
     }
-    for (cell, t) in parts.tasks.iter().zip(&scene.tasks) {
-        task(p, *cell, t, scene.accent, look);
+    let squash = |hit: BarHit| if scene.pressed == Some(hit) { PRESS_SQUASH } else { 1.0 };
+    windows_logo(p, parts.start, scene.accent, look.zoom(parts.start) * squash(BarHit::Start));
+    if let Some(cell) = parts.search {
+        p.icon(GLYPH_SEARCH, cell, SEARCH_ICON * look.zoom(cell) * squash(BarHit::Search), theme.text);
+    }
+    for (i, (cell, t)) in parts.tasks.iter().zip(&scene.tasks).enumerate() {
+        task(p, *cell, t, scene.accent, look, scene.pressed == Some(BarHit::Task(i)));
     }
     if let Some(more) = parts.more {
         p.icon(GLYPH_MORE, more, ICON * 0.75 * look.icons, theme.text);
@@ -840,6 +989,10 @@ fn paint(p: &mut Painter, parts: &DockParts, body: RectF, scene: &BarScene, look
         let (glyph, color) = mic_look(m, scene.accent, theme);
         p.icon(glyph, cell, MIC_ICON, color);
     }
+    if let (Some(cell), Some(net)) = (parts.network, &scene.network) {
+        let color = if net.is_online() { theme.text } else { theme.subtext };
+        p.icon(net.glyph(), cell, NET_ICON, color);
+    }
     if let (Some(cell), Some(level)) = (parts.battery, scene.battery) {
         battery(p, cell, level, theme, side.is_vertical());
     }
@@ -863,24 +1016,29 @@ fn desktop_mark(cell: RectF, side: Side) -> RectF {
 
 /// One app's button: its background when in front or flashing, its icon
 /// (or a plain app glyph), and the running pill.
-fn task(p: &mut Painter, cell: RectF, t: &TaskCell, accent: Rgba, look: &Look) {
+fn task(p: &mut Painter, cell: RectF, t: &TaskCell, accent: Rgba, look: &Look, pressed: bool) {
     let (theme, side) = (look.theme, look.side);
-    let back = if t.flashing {
-        Some(Rgba(accent.0, accent.1, accent.2, FLASH_ALPHA))
-    } else if t.active {
-        Some(Rgba(theme.text.0, theme.text.1, theme.text.2, ACTIVE_ALPHA))
-    } else {
-        None
-    };
     let zoom = look.zoom(cell);
-    if let Some(c) = back {
-        p.round_rect(highlight_rect(cell, side, zoom), HIGHLIGHT_RADIUS * zoom, c);
+    let hl = highlight_rect(cell, side, zoom);
+    if t.flashing {
+        p.round_rect(hl, HIGHLIGHT_RADIUS * zoom, AMBER_FLASH);
+        p.stroke_round_rect(hl.inset(0.5), (HIGHLIGHT_RADIUS * zoom - 0.5).max(0.0), 0.9, Rgba(AMBER_PILL.0, AMBER_PILL.1, AMBER_PILL.2, 0x99));
+    } else if t.active {
+        p.round_rect(hl, HIGHLIGHT_RADIUS * zoom, Rgba(theme.text.0, theme.text.1, theme.text.2, ACTIVE_ALPHA));
+        p.stroke_round_rect(hl.inset(0.5), (HIGHLIGHT_RADIUS * zoom - 0.5).max(0.0), 0.8, Rgba(0xFF, 0xFF, 0xFF, 0x24));
     }
-    let icon = centred(cell, ICON * zoom);
+    let icon_scale = zoom * if pressed { PRESS_SQUASH } else { 1.0 };
+    let mut icon = centred(cell, ICON * icon_scale);
+    match side {
+        Side::Bottom => icon.y -= t.hop,
+        Side::Top => icon.y += t.hop,
+        Side::Left => icon.x += t.hop,
+        Side::Right => icon.x -= t.hop,
+    }
     match (&t.icon, &t.large) {
         (_, Some(large)) if zoom >= ZOOM_MIN => p.scaled_image(large, icon),
         (Some(bmp), _) => p.crisp_image(bmp, icon),
-        (None, _) => p.icon(GLYPH_APP, icon, ICON * 0.8 * zoom, theme.subtext),
+        (None, _) => p.icon(GLYPH_APP, icon, ICON * 0.8 * icon_scale, theme.subtext),
     }
     if let Some(n) = &t.badge {
         let st = TextStyle { size: BADGE_TEXT, weight: 700, color: Rgba(0xFF, 0xFF, 0xFF, 0xFF), align: Align::Center, ..TextStyle::default() };
@@ -889,7 +1047,7 @@ fn task(p: &mut Painter, cell: RectF, t: &TaskCell, accent: Rgba, look: &Look) {
         p.text(n, r, &st);
     }
     if t.running {
-        let c = if t.active { accent } else { theme.subtext };
+        let c = if t.flashing { AMBER_PILL } else if t.active { accent } else { theme.subtext };
         let pill = pill_rect(cell, side, t.active, zoom);
         p.round_rect(pill, PILL_THICK / 2.0, c);
     }
@@ -1051,9 +1209,10 @@ mod tests {
 
     #[test]
     fn hits_find_the_part_under_the_pointer() {
-        let parts = layout_dock(48.0, 1536.0, false, Contents { battery: true, clock: true, ..Contents::default() }, BUTTON_W);
+        let parts = layout_dock(48.0, 1536.0, false, Contents { network: true, battery: true, clock: true, ..Contents::default() }, BUTTON_W);
         let hits = hits_of(&parts);
         assert_eq!(hit_at(&hits, parts.start.x + 1.0, 24.0), Some(BarHit::Start));
+        assert_eq!(hit_at(&hits, parts.network.unwrap().x + 1.0, 24.0), Some(BarHit::Network));
         assert_eq!(hit_at(&hits, parts.battery.unwrap().x + 1.0, 24.0), Some(BarHit::Battery));
         assert_eq!(parts.mic, None);
         let theme = Theme::default();
@@ -1185,8 +1344,9 @@ mod tests {
             running,
             active,
             flashing: false,
+            hop: 0.0,
         };
-        let contents = Contents { search: true, tasks: 8, tray: 0, chevron: true, mic: true, battery: true, clock: true, desktop: true };
+        let contents = Contents { search: true, tasks: 8, tray: 0, chevron: true, mic: true, network: true, battery: true, clock: true, desktop: true };
         let w = layout_dock(THICK, 1200.0, false, contents, BUTTON_W).len.ceil();
         let lens = lens(w);
         let thick = THICK + lens.swell();
@@ -1207,15 +1367,21 @@ mod tests {
                 clock: Some(super::super::clock::clock_text()),
                 accent: theme.accent,
                 hover: None,
+                pressed: None,
                 search: true,
                 mic: Some(Mic { muted: false, in_use: false }),
+                network: Some(NetworkStatus {
+                    kind: crate::controls::network::NetworkKind::Ethernet,
+                    name: Some("Network".into()),
+                    bars: None,
+                }),
                 battery: Some((84, false)),
                 tasks,
                 tray: Vec::new(),
                 chevron: Some(false),
                 desktop: true,
             };
-            let look = Look { theme: &theme, side: Side::Bottom, lens, hair: 0.5, icons: 1.0 };
+            let look = Look { theme: &theme, side: Side::Bottom, lens, hair: 0.5, icons: 1.0, floating: false, radius: DOCK_RADIUS };
             paint(p, &parts, RectF { x: 0.0, y: h - thick, w, h: thick }, &scene, &look);
         });
     }

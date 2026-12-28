@@ -2,10 +2,15 @@
 //! which it takes when clicked and hands back when done.
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetActiveWindow, SetFocus};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, GetForegroundWindow, GetParent, GetWindowThreadProcessId, SetForegroundWindow,
+};
 
 use crate::layout::RectF;
 use crate::ui::painter::{Painter, TextStyle};
+use crate::window::overlay;
 
 pub const MAX_TEXT: usize = 64;
 const CARET_H: f32 = 14.0;
@@ -24,19 +29,37 @@ impl Keyboard {
         self.active
     }
 
-    /// Takes the keyboard for the island's window.
+    /// Takes the keyboard (and Win32 focus/IME context) for the island's window.
     pub fn focus(&mut self, hwnd: HWND) {
-        if self.has_keyboard() {
-            return;
-        }
         self.active = true;
         self.own = hwnd.0 as isize;
+        if hwnd.0.is_null() {
+            return;
+        }
+        let focused = unsafe {
+            let fg = GetForegroundWindow();
+            let foc = GetFocus();
+            fg == hwnd && (foc == hwnd || GetParent(foc).is_ok_and(|p| p == hwnd))
+        };
+        if focused {
+            return;
+        }
         let prev = unsafe { GetForegroundWindow() };
-        if prev != hwnd {
+        if prev != hwnd && !prev.0.is_null() {
             self.prev = Some(prev.0 as isize);
         }
+        overlay::set_activatable(hwnd, true);
         unsafe {
+            let cur = GetCurrentThreadId();
+            let fg_tid = if prev.0.is_null() { 0 } else { GetWindowThreadProcessId(prev, None) };
+            let attached = fg_tid != 0 && fg_tid != cur && AttachThreadInput(cur, fg_tid, true).as_bool();
+            let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
+            let _ = SetActiveWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
+            if attached {
+                let _ = AttachThreadInput(cur, fg_tid, false);
+            }
         }
     }
 
@@ -50,6 +73,9 @@ impl Keyboard {
     pub fn let_go(&mut self) {
         self.active = false;
         self.prev = None;
+        if self.own != 0 {
+            overlay::set_activatable(HWND(self.own as *mut _), false);
+        }
     }
 
     /// Gives the keyboard back to the window that had it, unless the user
@@ -57,6 +83,9 @@ impl Keyboard {
     pub fn release(&mut self) {
         let ours = self.has_keyboard();
         self.active = false;
+        if self.own != 0 {
+            overlay::set_activatable(HWND(self.own as *mut _), false);
+        }
         if let Some(h) = self.prev.take().filter(|_| ours) {
             unsafe {
                 let _ = SetForegroundWindow(HWND(h as *mut _));
@@ -69,6 +98,7 @@ impl Keyboard {
 #[derive(Default)]
 pub struct Field {
     pub text: String,
+    ime_comp: String,
     keys: Keyboard,
 }
 
@@ -76,7 +106,7 @@ impl Field {
     /// Being typed into, for a picture: without a window.
     #[cfg(test)]
     pub fn typed(text: &str) -> Field {
-        Field { text: text.into(), keys: Keyboard { active: true, ..Keyboard::default() } }
+        Field { text: text.into(), ime_comp: String::new(), keys: Keyboard { active: true, ..Keyboard::default() } }
     }
 
     pub fn active(&self) -> bool {
@@ -92,21 +122,40 @@ impl Field {
     }
 
     pub fn let_go(&mut self) {
+        self.ime_comp.clear();
         self.keys.let_go();
     }
 
     pub fn release(&mut self) {
+        self.ime_comp.clear();
         self.keys.release();
     }
 
     pub fn type_char(&mut self, c: char) {
+        self.ime_comp.clear();
         self.text = edited(&self.text, c);
+    }
+
+    pub fn on_ime_comp(&mut self, comp: &str) {
+        self.ime_comp = comp.to_string();
+    }
+
+    pub fn on_ime_commit(&mut self, committed: &str) {
+        self.ime_comp.clear();
+        for c in committed.chars() {
+            self.text = edited(&self.text, c);
+        }
     }
 
     /// The text (or `hint` while empty and unused) in `r`, with a caret.
     pub fn draw(&self, p: &mut Painter, r: RectF, hint: &str, size: f32) {
-        let hinting = self.text.is_empty() && !self.active();
-        let (text, color) = if hinting { (hint, p.theme.subtext) } else { (self.text.as_str(), p.theme.text) };
+        let shown = if self.active() && !self.ime_comp.is_empty() {
+            std::borrow::Cow::Owned(format!("{}{}", self.text, self.ime_comp))
+        } else {
+            std::borrow::Cow::Borrowed(self.text.as_str())
+        };
+        let hinting = shown.is_empty() && !self.active();
+        let (text, color) = if hinting { (hint, p.theme.subtext) } else { (shown.as_ref(), p.theme.text) };
         let st = TextStyle { size, color, ..TextStyle::default() };
         let tw = p.text_width(text, &st).ceil();
         // Too long while typing: its end shows, where the typing is.

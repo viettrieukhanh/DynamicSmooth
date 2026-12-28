@@ -1,13 +1,11 @@
 //! The music panel: art, title, artist, seek bar and transport buttons, plus
 //! the closed island's live activity (art + equaliser) while playing.
 
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 
-use super::lyrics::{LyricLine, TrackQuery, current_line, fetch};
 use super::session::MusicService;
 use super::timeline::{estimate_position, steady_position};
 use super::{MediaSnapshot, MusicAction, empty};
@@ -34,6 +32,8 @@ const GLYPH_MUSIC: char = '\u{E8D6}';
 
 /// Redraw interval while the wave moves or a button press fades (~30 fps).
 const FRAME_MS: u32 = 33;
+/// Redraw interval when counting elapsed time without a known duration.
+const COUNT_MS: u32 = 250;
 /// How long a pressed button's glow takes to fade.
 const PRESS_MS: u64 = 260;
 /// Time for the seek wave to travel one wavelength.
@@ -43,16 +43,9 @@ const WAVE_AMP: f32 = 3.2;
 const BUTTON_R: f32 = 22.0;
 
 const SEEK_GAP: f32 = 24.0;
-const LYRIC_H: f32 = 44.0;
 /// The play buttons' centre, from the top of the controls column; the
 /// volume row sits under them.
 const CONTROLS_CY: f32 = 34.0;
-const NO_LYRICS: &str = "No lyrics for this track";
-
-/// The note shown in place of lyrics once a lookup found none.
-fn lyric_note(on: bool, lines: Option<&Vec<LyricLine>>) -> Option<&'static str> {
-    (on && lines.is_some_and(|l| l.is_empty())).then_some(NO_LYRICS)
-}
 const ON_ACCENT: Rgba = Rgba(0x10, 0x10, 0x12, 0xFF);
 
 fn v(x: f32, y: f32) -> windows::Foundation::Numerics::Vector2 {
@@ -89,10 +82,16 @@ fn skip_glyph(p: &mut Painter, cx: f32, cy: f32, s: f32, dir: f32, c: Rgba) {
 }
 
 /// How often the open panel must redraw: every frame while the wave moves
-/// or a press glow fades, otherwise never.
-fn frame_interval(moving: bool, press_age_ms: Option<u64>) -> Option<u32> {
+/// or a press glow fades, slower while counting without duration, else never.
+fn frame_interval(moving: bool, counting: bool, press_age_ms: Option<u64>) -> Option<u32> {
     let fading = press_age_ms.is_some_and(|a| a <= PRESS_MS);
-    (moving || fading).then_some(FRAME_MS)
+    if moving || fading {
+        Some(FRAME_MS)
+    } else if counting {
+        Some(COUNT_MS)
+    } else {
+        None
+    }
 }
 
 /// The pressed button's glow strength, 1 at the press down to nothing.
@@ -130,7 +129,7 @@ fn draw_titles(p: &mut Painter, r: RectF, s: &MediaSnapshot, accent: Rgba) {
     let theme = p.theme.clone();
     let mid = r.y + r.h / 2.0;
     let title = TextStyle { size: 19.0, weight: 700, color: theme.text, ..TextStyle::default() };
-    let name = if s.title.is_empty() { "Unknown title" } else { s.title.as_str() };
+    let name = if s.title.is_empty() { "Không rõ tên bài" } else { s.title.as_str() };
     p.text(name, RectF { y: mid - 30.0, h: 28.0, ..r }, &title);
     let artist = TextStyle { size: 14.0, color: accent, ..TextStyle::default() };
     let app = app_name(&s.app_id);
@@ -200,10 +199,18 @@ fn draw_seek(p: &mut Painter, r: RectF, frac: f32, phase: Option<f32>, accent: R
     p.round_rect(RectF { x: thumb - 2.0, y: y - 8.0, w: 4.0, h: 16.0 }, 2.0, theme.text);
 }
 
-/// Lyrics kept for this many recent tracks.
-const LYRICS_CACHE: usize = 20;
-
 type TrackKey = (String, String);
+
+/// Elapsed time to show: uses the dragged position while scrubbing,
+/// keeps advancing from `pos_ms` when `duration_ms` is unknown, and clamps
+/// to `duration_ms` otherwise.
+fn shown_ms(drag: Option<f32>, duration_ms: u64, pos_ms: u64) -> u64 {
+    match (drag, duration_ms) {
+        (Some(f), d) => (f.clamp(0.0, 1.0) as f64 * d as f64) as u64,
+        (None, 0) => pos_ms,
+        (None, d) => pos_ms.min(d),
+    }
+}
 
 /// What is left, counted in whole seconds: it changes together with the time
 /// that has passed, not a moment later.
@@ -252,15 +259,13 @@ fn now_ms() -> u64 {
 pub struct MusicPanel {
     svc: MusicService,
     snap: Option<MediaSnapshot>,
-    art_src: Option<Arc<Vec<u8>>>,
+    /// Weak pointer to the decoded source bytes so we avoid re-decoding
+    /// without pinning up to 4 MB of raw art bytes in RAM.
+    art_src: Option<Weak<Vec<u8>>>,
     art: Option<ID2D1Bitmap1>,
     art_accent: Option<Rgba>,
     /// Seek fraction while the user drags the bar.
     drag: Option<f32>,
-    lyrics_on: bool,
-    /// Recent tracks' lyrics (empty = looked up, none found).
-    lyrics: VecDeque<(TrackKey, Vec<LyricLine>)>,
-    lyrics_pending: Option<TrackKey>,
     /// The last button pressed and when, for its fading glow.
     pressed: Option<(MusicAction, u64)>,
     /// The position last shown, for the track it belongs to.
@@ -283,9 +288,6 @@ impl MusicPanel {
             art: None,
             art_accent: None,
             drag: None,
-            lyrics_on: false,
-            lyrics: VecDeque::new(),
-            lyrics_pending: None,
             pressed: None,
             shown_pos: None,
             audio: None,
@@ -317,36 +319,6 @@ impl MusicPanel {
         hits.push(HitRegion { rect: RectF { y: bar.y - 5.0, h: bar.h + 10.0, ..bar }, action: Action::VolumeBar, drag: true });
     }
 
-    fn lines_for(&self, key: &TrackKey) -> Option<&Vec<LyricLine>> {
-        self.lyrics.iter().find(|(k, _)| k == key).map(|(_, l)| l)
-    }
-
-    /// Asks LRCLIB once per track, only when lyrics are turned on.
-    fn maybe_fetch_lyrics(&mut self, ctx: &Ctx) {
-        self.lyrics_on = ctx.cfg.music.lyrics;
-        let Some(s) = &self.snap else { return };
-        if !self.lyrics_on || s.title.is_empty() {
-            return;
-        }
-        let key = (s.title.clone(), s.artist.clone());
-        if self.lines_for(&key).is_some() || self.lyrics_pending.as_ref() == Some(&key) {
-            return;
-        }
-        self.lyrics_pending = Some(key.clone());
-        fetch(ctx.tx.clone(), TrackQuery { key, album: s.album.clone(), duration_ms: s.duration_ms });
-    }
-
-    /// The current and next lyric lines, when lyrics are on and known.
-    fn lyric_pair(&self, s: &MediaSnapshot, pos_ms: u64) -> Option<(String, String)> {
-        if !self.lyrics_on {
-            return None;
-        }
-        let lines = self.lines_for(&(s.title.clone(), s.artist.clone()))?;
-        let i = current_line(lines, pos_ms)?;
-        let next = lines.get(i + 1).map(|l| l.text.clone()).unwrap_or_default();
-        Some((lines[i].text.clone(), next))
-    }
-
     fn accent(&self, theme_accent: Rgba) -> Rgba {
         self.art_accent.unwrap_or(theme_accent)
     }
@@ -354,7 +326,7 @@ impl MusicPanel {
     fn update_art(&mut self, ctx: &Ctx) {
         let src = self.snap.as_ref().and_then(|s| s.art.clone());
         let same = match (&src, &self.art_src) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (Some(a), Some(w)) => w.strong_count() > 0 && std::ptr::eq(Arc::as_ptr(a), w.as_ptr()),
             (None, None) => true,
             _ => false,
         };
@@ -372,7 +344,7 @@ impl MusicPanel {
                 Err(e) => log::debug(&format!("album art decode failed: {e}")),
             }
         }
-        self.art_src = src;
+        self.art_src = src.as_ref().map(Arc::downgrade);
     }
 
     /// Optimistic local update so buttons feel instant; the next snapshot
@@ -430,10 +402,8 @@ impl Panel for MusicPanel {
         let key = (s.title.clone(), s.artist.clone());
         let last = self.shown_pos.as_ref().filter(|(k, _)| *k == key).map(|(_, p)| *p);
         let pos = steady_position(last, estimate_position(&s, now), s.playing);
-        let lyric = self.lyric_pair(&s, pos);
-        let note = lyric_note(self.lyrics_on, self.lines_for(&key));
         self.shown_pos = Some((key, pos));
-        let block = ART + SEEK_GAP + 26.0 + if lyric.is_some() || note.is_some() { LYRIC_H } else { 0.0 };
+        let block = ART + SEEK_GAP + 26.0;
         let top = (area.y + (area.h - block) / 2.0).max(area.y).round();
         let art = RectF { x: area.x, y: top, w: ART, h: ART };
         self.draw_art(p, art, accent);
@@ -453,7 +423,7 @@ impl Panel for MusicPanel {
             (None, d) => pos as f32 / d as f32,
         };
         let seek_y = art.y + ART + SEEK_GAP;
-        let phase = s.playing.then(|| wave_phase(now));
+        let phase = (s.playing && duration > 0).then(|| wave_phase(now));
         draw_seek(p, RectF { x: area.x, y: seek_y, w: area.w, h: 0.0 }, frac, phase, accent);
         if duration > 0 {
             hits.push(HitRegion {
@@ -462,22 +432,13 @@ impl Panel for MusicPanel {
                 drag: true,
             });
         }
-        let shown_ms = (frac.clamp(0.0, 1.0) as f64 * duration as f64) as u64;
+        let shown = shown_ms(self.drag, duration, pos);
         let times = RectF { x: area.x, y: seek_y + 9.0, w: area.w, h: 18.0 };
         let mono = TextStyle { size: 12.5, weight: 600, color: theme.subtext, mono: true, ..TextStyle::default() };
-        p.text(&fmt_time(shown_ms), times, &mono);
-        let rem = format!("-{}", fmt_time(left_ms(duration, shown_ms)));
-        p.text(&rem, times, &TextStyle { align: Align::Right, ..mono });
-
-        if let Some((cur, next)) = lyric {
-            let y = times.y + 24.0;
-            let st = TextStyle { size: 14.0, weight: 700, color: theme.text, align: Align::Center, ..TextStyle::default() };
-            p.text(&cur, RectF { x: area.x, y, w: area.w, h: 20.0 }, &st);
-            let nx = TextStyle { size: 12.0, weight: 400, color: theme.subtext, ..st };
-            p.text(&next, RectF { x: area.x, y: y + 20.0, w: area.w, h: 18.0 }, &nx);
-        } else if let Some(n) = note {
-            let st = TextStyle { size: 12.0, color: theme.subtext, align: Align::Center, ..TextStyle::default() };
-            p.text(n, RectF { x: area.x, y: times.y + 32.0, w: area.w, h: 18.0 }, &st);
+        p.text(&fmt_time(shown), times, &mono);
+        if duration > 0 {
+            let rem = format!("-{}", fmt_time(left_ms(duration, shown)));
+            p.text(&rem, times, &TextStyle { align: Align::Right, ..mono });
         }
     }
 
@@ -535,7 +496,6 @@ impl Panel for MusicPanel {
                     self.places = empty::places(ctx.dev);
                 }
                 self.update_art(ctx);
-                self.maybe_fetch_lyrics(ctx);
                 self.refresh_volume();
                 true
             }
@@ -543,24 +503,15 @@ impl Panel for MusicPanel {
                 self.volume = Some((*level, *muted));
                 self.snap.is_some()
             }
-            AppEvent::Lyrics { key, lines } => {
-                if self.lyrics_pending.as_ref() == Some(key) {
-                    self.lyrics_pending = None;
-                }
-                if self.lyrics.len() >= LYRICS_CACHE {
-                    self.lyrics.pop_front();
-                }
-                self.lyrics.push_back((key.clone(), lines.clone()));
-                true
-            }
             _ => false,
         }
     }
 
     fn tick_ms(&self) -> Option<u32> {
         let moving = self.snap.as_ref().is_some_and(|s| s.playing && s.duration_ms > 0);
+        let counting = self.snap.as_ref().is_some_and(|s| s.playing && s.duration_ms == 0);
         let age = self.pressed.map(|(_, at)| now_ms().saturating_sub(at));
-        frame_interval(moving, age)
+        frame_interval(moving, counting, age)
     }
 
     fn live(&self) -> Option<Live> {
@@ -578,20 +529,13 @@ mod tests {
     use crate::ui::painter::shot;
 
     #[test]
-    fn no_lyrics_note_shows_only_after_a_lookup_found_none() {
-        let line = LyricLine { at_ms: 0, text: "la".into() };
-        assert_eq!(lyric_note(true, Some(&Vec::new())), Some(NO_LYRICS));
-        assert_eq!(lyric_note(true, Some(&vec![line])), None);
-        assert_eq!(lyric_note(true, None), None);
-        assert_eq!(lyric_note(false, Some(&Vec::new())), None);
-    }
-
-    #[test]
     fn redraws_fast_only_while_playing_or_a_press_fades() {
-        assert_eq!(frame_interval(true, None), Some(FRAME_MS));
-        assert_eq!(frame_interval(false, None), None);
-        assert_eq!(frame_interval(false, Some(50)), Some(FRAME_MS));
-        assert_eq!(frame_interval(false, Some(PRESS_MS + 1)), None);
+        assert_eq!(frame_interval(true, false, None), Some(FRAME_MS));
+        assert_eq!(frame_interval(false, true, None), Some(COUNT_MS));
+        assert_eq!(frame_interval(false, false, None), None);
+        assert_eq!(frame_interval(false, false, Some(50)), Some(FRAME_MS));
+        assert_eq!(frame_interval(false, true, Some(50)), Some(FRAME_MS));
+        assert_eq!(frame_interval(false, false, Some(PRESS_MS + 1)), None);
     }
 
     #[test]
@@ -631,6 +575,9 @@ mod tests {
         assert_eq!(fmt_time(0), "0:00");
         assert_eq!(fmt_time(187_400), "3:07");
         assert_eq!(fmt_time(3_725_000), "1:02:05");
+        assert_eq!(shown_ms(None, 0, 42_000), 42_000);
+        assert_eq!(shown_ms(None, 200_000, 210_000), 200_000);
+        assert_eq!(shown_ms(Some(0.5), 200_000, 0), 100_000);
     }
 
     #[test]
@@ -662,9 +609,6 @@ mod tests {
         });
         m.art_accent = Some(Rgba(0xFF, 0xA8, 0x8C, 0xFF));
         m.volume = Some((0.62, false));
-        m.lyrics_on = true;
-        let line = |at_ms, text: &str| LyricLine { at_ms, text: text.into() };
-        m.lyrics.push_back((("Evening over the hills".into(), "The Paper Lanterns".into()), vec![line(80_000, "And the lights come on below"), line(88_000, "One by one by one")]));
         m
     }
 

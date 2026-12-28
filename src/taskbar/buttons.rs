@@ -44,12 +44,16 @@ const GLYPH_UNPIN: char = '\u{E77A}';
 const GLYPH_SETTINGS: char = '\u{E713}';
 const GLYPH_OPEN: char = '\u{E8A7}';
 const GLYPH_TASKBAR: char = '\u{E75B}';
+const GLYPH_ADMIN: char = '\u{E7EF}';
+const GLYPH_FOLDER: char = '\u{E838}';
 
 /// A line of an app's right-click menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TaskLine {
     Pin,
     Unpin,
+    RunAdmin,
+    OpenLocation,
     CloseOne,
     CloseAll,
 }
@@ -57,10 +61,12 @@ enum TaskLine {
 impl TaskLine {
     fn label(self) -> &'static str {
         match self {
-            TaskLine::Pin => "Pin to taskbar",
-            TaskLine::Unpin => "Unpin from taskbar",
-            TaskLine::CloseOne => "Close window",
-            TaskLine::CloseAll => "Close all windows",
+            TaskLine::Pin => "Ghim vào thanh tác vụ",
+            TaskLine::Unpin => "Bỏ ghim khỏi thanh tác vụ",
+            TaskLine::RunAdmin => "Chạy với quyền quản trị",
+            TaskLine::OpenLocation => "Mở thư mục chứa tệp",
+            TaskLine::CloseOne => "Đóng cửa sổ",
+            TaskLine::CloseAll => "Đóng tất cả cửa sổ",
         }
     }
 
@@ -68,19 +74,26 @@ impl TaskLine {
         match self {
             TaskLine::Pin => GLYPH_PIN,
             TaskLine::Unpin => GLYPH_UNPIN,
+            TaskLine::RunAdmin => GLYPH_ADMIN,
+            TaskLine::OpenLocation => GLYPH_FOLDER,
             TaskLine::CloseOne | TaskLine::CloseAll => GLYPH_CLOSE,
         }
     }
 }
 
-/// An app's menu: pin or unpin, and close what is open.
-fn task_lines(pinned: bool, windows: usize) -> Vec<TaskLine> {
-    let pin = if pinned { TaskLine::Unpin } else { TaskLine::Pin };
-    match windows {
-        0 => vec![pin],
-        1 => vec![pin, TaskLine::CloseOne],
-        _ => vec![pin, TaskLine::CloseAll],
+/// An app's menu: pin or unpin, optional admin/location, and close what is open.
+fn task_lines(pinned: bool, windows: usize, has_exe: bool) -> Vec<TaskLine> {
+    let mut lines = vec![if pinned { TaskLine::Unpin } else { TaskLine::Pin }];
+    if has_exe {
+        lines.push(TaskLine::RunAdmin);
+        lines.push(TaskLine::OpenLocation);
     }
+    match windows {
+        0 => {}
+        1 => lines.push(TaskLine::CloseOne),
+        _ => lines.push(TaskLine::CloseAll),
+    }
+    lines
 }
 
 /// Where to look for an app's icon, best first: its pin, its app id, its
@@ -105,6 +118,8 @@ fn icon_order(pin: Option<String>, entry: Option<String>, exe: &str, own_exe: &s
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum MenuCmd {
     TogglePin(String),
+    RunAdmin(String),
+    OpenLocation(String),
     CloseAll(String),
     Open(String),
     Run(TrayCommand),
@@ -196,6 +211,7 @@ impl Host {
                 running: !g.windows.is_empty(),
                 active: active.is_some_and(|a| g.windows.contains(&a)),
                 flashing: g.flashing,
+                hop: self.hop_dip(&g.key),
             });
         }
         out
@@ -301,7 +317,10 @@ impl Host {
     pub(super) fn click_task(&mut self, i: usize, g: usize, anchor: Option<RectI>) {
         let Some(group) = self.bar_groups(i).get(g).cloned() else { return };
         match click_action(&group, self.tasks.active()) {
-            TaskClick::Launch => self.launch_group(&group),
+            TaskClick::Launch => {
+                self.start_hop(&group.key);
+                self.launch_group(&group);
+            }
             TaskClick::Activate(h) => winwatch::activate(h),
             TaskClick::Minimize(h) => winwatch::minimize(h),
             TaskClick::Choose => {
@@ -331,7 +350,11 @@ impl Host {
     pub(super) fn task_menu(&mut self, i: usize, g: usize) {
         let Some(group) = self.bar_groups(i).get(g).cloned() else { return };
         let key = group.key.clone();
-        let items = task_lines(group.pin.is_some(), group.windows.len())
+        let exe_path = self
+            .launch_entry(&group)
+            .and_then(|e| pins::resolve_exe_path(&e))
+            .or_else(|| self.first_window(&group).map(|w| w.exe.clone()).filter(|p| !p.is_empty() && std::path::Path::new(p).is_file()));
+        let items = task_lines(group.pin.is_some(), group.windows.len(), exe_path.is_some())
             .into_iter()
             .map(|l| MenuItem {
                 label: l.label().to_string(),
@@ -340,6 +363,8 @@ impl Host {
                 bold: false,
                 cmd: match l {
                     TaskLine::Pin | TaskLine::Unpin => MenuCmd::TogglePin(key.clone()),
+                    TaskLine::RunAdmin => MenuCmd::RunAdmin(exe_path.clone().unwrap_or_default()),
+                    TaskLine::OpenLocation => MenuCmd::OpenLocation(exe_path.clone().unwrap_or_default()),
                     TaskLine::CloseOne | TaskLine::CloseAll => MenuCmd::CloseAll(key.clone()),
                 },
             })
@@ -377,7 +402,7 @@ impl Host {
     /// Right click on the dock itself, at (`x`, `y`) in bar `i` (client px).
     pub(super) fn dock_menu(&mut self, i: usize, x: i32, y: i32) {
         let mut items = vec![MenuItem {
-            label: "Taskbar settings".into(),
+            label: "Cài đặt thanh tác vụ".into(),
             glyph: Some(GLYPH_SETTINGS),
             icon: None,
             bold: false,
@@ -385,7 +410,7 @@ impl Host {
         }];
         let hides = self.cfg.hiding() != BarHide::Off;
         items.push(MenuItem {
-            label: if hides { "Turn auto-hide off" } else { "Turn auto-hide on" }.into(),
+            label: if hides { "Tắt tự động ẩn" } else { "Bật tự động ẩn" }.into(),
             glyph: Some(if hides { GLYPH_PIN } else { GLYPH_UNPIN }),
             icon: None,
             bold: false,
@@ -393,7 +418,7 @@ impl Host {
         });
         if super::enabled() {
             items.push(MenuItem {
-                label: "Show Windows' taskbar".into(),
+                label: "Hiện thanh tác vụ Windows".into(),
                 glyph: Some(GLYPH_TASKBAR),
                 icon: None,
                 bold: false,
@@ -407,7 +432,7 @@ impl Host {
 
     /// Right click on a tray icon whose app can't be reached for its own menu.
     pub(super) fn silent_menu(&mut self, i: usize, icon: &Icon, anchor: Option<RectI>) {
-        let open = MenuItem { label: "Open".into(), glyph: Some(GLYPH_OPEN), icon: None, bold: false, cmd: MenuCmd::Start(icon.exe.clone()) };
+        let open = MenuItem { label: "Mở".into(), glyph: Some(GLYPH_OPEN), icon: None, bold: false, cmd: MenuCmd::Start(icon.exe.clone()) };
         self.toggle_menu(i, MenuOf::Tray(icon.id), vec![open], anchor);
     }
 
@@ -473,6 +498,12 @@ impl Host {
                 if let Some(g) = find(&key) {
                     self.toggle_pin(&groups[g]);
                 }
+            }
+            MenuCmd::RunAdmin(path) => {
+                pins::launch_admin(&path);
+            }
+            MenuCmd::OpenLocation(path) => {
+                pins::open_file_location(&path);
             }
             MenuCmd::CloseAll(key) => {
                 if let Some(g) = find(&key) {
@@ -569,7 +600,7 @@ impl Host {
                     ..TextStyle::default()
                 };
                 let text = RectF { x: r.x + ROW_INDENT, w: r.w - ROW_INDENT - flyout::CLOSE_W, ..*r };
-                p.text(if title.is_empty() { "Untitled window" } else { title }, text, &st);
+                p.text(if title.is_empty() { "Cửa sổ không tên" } else { title }, text, &st);
                 let close = RectF { x: r.x + r.w - flyout::CLOSE_W, w: flyout::CLOSE_W, ..*r };
                 p.icon(GLYPH_CLOSE, close, CLOSE_SIZE, theme.subtext);
             }
@@ -759,9 +790,13 @@ mod tests {
 
     #[test]
     fn an_apps_menu_offers_pinning_and_closing_what_is_open() {
-        assert_eq!(task_lines(false, 0), [TaskLine::Pin]);
-        assert_eq!(task_lines(true, 1), [TaskLine::Unpin, TaskLine::CloseOne]);
-        assert_eq!(task_lines(false, 3), [TaskLine::Pin, TaskLine::CloseAll]);
-        assert_eq!((TaskLine::Unpin.label(), TaskLine::CloseAll.label()), ("Unpin from taskbar", "Close all windows"));
+        assert_eq!(task_lines(false, 0, false), [TaskLine::Pin]);
+        assert_eq!(task_lines(true, 1, false), [TaskLine::Unpin, TaskLine::CloseOne]);
+        assert_eq!(task_lines(false, 3, false), [TaskLine::Pin, TaskLine::CloseAll]);
+        assert_eq!(
+            task_lines(true, 1, true),
+            [TaskLine::Unpin, TaskLine::RunAdmin, TaskLine::OpenLocation, TaskLine::CloseOne]
+        );
+        assert_eq!((TaskLine::Unpin.label(), TaskLine::CloseAll.label()), ("Bỏ ghim khỏi thanh tác vụ", "Đóng tất cả cửa sổ"));
     }
 }

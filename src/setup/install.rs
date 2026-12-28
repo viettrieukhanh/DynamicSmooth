@@ -61,7 +61,7 @@ pub fn folder_in(picked: &Path) -> PathBuf {
 /// Ends the running app, wherever it was started from.
 fn quit_running() -> Result<(), String> {
     let Ok(app) = (unsafe { FindWindowW(CLASS_NAME, None) }) else { return Ok(()) };
-    end(app).map_err(|e| format!("PixelPerch is still running and couldn't be closed: {e}"))
+    end(app).map_err(|e| format!("PixelPerch vẫn đang chạy và không thể đóng: {e}"))
 }
 
 fn end(app: HWND) -> windows::core::Result<()> {
@@ -199,7 +199,7 @@ fn start(dir: &Path) -> Result<(), String> {
     } else {
         Command::new(&exe)
     };
-    run.current_dir(dir).spawn().map(|_| ()).map_err(|e| format!("It couldn't be started: {e}"))
+    run.current_dir(dir).spawn().map(|_| ()).map_err(|e| format!("Không thể khởi chạy ứng dụng: {e}"))
 }
 
 fn write(name: &str, text: &str) -> windows::core::Result<()> {
@@ -220,7 +220,7 @@ fn list(dir: &Path, size: usize) -> windows::core::Result<()> {
     write("DisplayIcon", &exe.to_string_lossy())?;
     write("InstallLocation", &dir.to_string_lossy())?;
     write("UninstallString", &format!("\"{}\" {}", exe.display(), super::UNINSTALL))?;
-    write("URLInfoAbout", crate::update::PAGE)?;
+    write("URLInfoAbout", "https://github.com/Rover1218/PixelPerch")?;
     write_number("EstimatedSize", (size / 1024) as u32)?;
     write_number("NoModify", 1)?;
     write_number("NoRepair", 1)
@@ -238,7 +238,7 @@ fn shortcut(dir: &Path) -> windows::core::Result<()> {
         link.SetPath(&HSTRING::from(dir.join(EXE).as_path()))?;
         link.SetArguments(w!("--settings"))?;
         link.SetWorkingDirectory(&HSTRING::from(dir))?;
-        link.SetDescription(w!("Dynamic Island and dock"))?;
+        link.SetDescription(w!("Thanh nổi Dynamic Island và Dock tiếng Việt"))?;
         link.cast::<IPersistFile>()?.Save(&HSTRING::from(file.as_path()), true)
     }
 }
@@ -262,13 +262,13 @@ pub fn start_setup(exe: &Path, what: &str, dir: &Path) -> Result<(), String> {
 /// Takes everything back; settings and history only if `data`.
 pub fn uninstall(dir: &Path, data: bool) -> Result<(), String> {
     if !dir.join(EXE).is_file() {
-        return Err("PixelPerch isn't in that folder any more".into());
+        return Err("Không còn thấy PixelPerch trong thư mục đó".into());
     }
     quit_running()?;
     // All or nothing: its watchdog, or a scanner, can still hold it.
     if let Err(e) = patiently(|| free(&dir.join(EXE))) {
         let _ = start(dir);
-        return Err(format!("PixelPerch is still in use: {e}"));
+        return Err(format!("PixelPerch vẫn đang được sử dụng: {e}"));
     }
     identity::unregister();
     if let Err(e) = crate::autostart::remove() {
@@ -277,7 +277,7 @@ pub fn uninstall(dir: &Path, data: bool) -> Result<(), String> {
     if let Some(link) = shortcut_file() {
         let _ = std::fs::remove_file(link);
     }
-    remove_files(dir, data).map_err(|e| format!("Some files are still in use: {e}"))?;
+    remove_files(dir, data).map_err(|e| format!("Một số tệp vẫn đang được sử dụng: {e}"))?;
     let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, APPS_KEY) };
     Ok(())
 }

@@ -9,7 +9,7 @@ use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
     IShellItem, IShellItem2, IShellLinkW, KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SHCreateItemFromIDList,
     SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHGetIDListFromObject, SHGetKnownFolderPath, SIGDN_DESKTOPABSOLUTEPARSING,
-    ShellExecuteExW, ShellLink,
+    ShellExecuteExW, ShellExecuteW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, Interface, PWSTR, w};
@@ -250,6 +250,36 @@ pub fn launch(entry: &str) -> bool {
         crate::log::debug("taskbar: an app failed to open");
     }
     ok
+}
+
+/// Resolves an executable or file path from a pin entry (`shell:AppsFolder\...`, `.lnk`, or `.exe`).
+pub fn resolve_exe_path(entry: &str) -> Option<String> {
+    let candidate = match pin_target(entry) {
+        PinTarget::Path(p) if p.to_ascii_lowercase().ends_with(".lnk") => link_keys(&p).exe?,
+        PinTarget::Path(p) => p,
+        PinTarget::App(id) if id.starts_with('{') => expand_known_folder(&id, known_folder),
+        PinTarget::App(id) => program_of_app(&id)?,
+    };
+    (!candidate.is_empty() && std::path::Path::new(&candidate).is_file()).then_some(candidate)
+}
+
+/// Launches `path` elevated (UAC prompt).
+pub fn launch_admin(path: &str) -> bool {
+    if path.chars().any(char::is_control) {
+        return false;
+    }
+    let h = unsafe { ShellExecuteW(None, w!("runas"), &HSTRING::from(path), None, None, SW_SHOWNORMAL) };
+    h.0 as isize > 32
+}
+
+/// Opens Explorer with `path` selected.
+pub fn open_file_location(path: &str) -> bool {
+    if path.chars().any(char::is_control) || path.contains('"') {
+        return false;
+    }
+    let arg = format!("/select,\"{path}\"");
+    let h = unsafe { ShellExecuteW(None, w!("open"), w!("explorer.exe"), &HSTRING::from(arg), None, SW_SHOWNORMAL) };
+    h.0 as isize > 32
 }
 
 /// The pin entry for a running window's app: its app id when it has a

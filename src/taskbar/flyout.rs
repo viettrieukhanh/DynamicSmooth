@@ -232,7 +232,11 @@ impl Flyout {
             }
             let mut visual = IslandVisual::new(dev, hwnd)?;
             visual.set_pace(super::pace());
+            visual.set_motion_style(super::motion_style());
             visual.set_theme(theme)?;
+            let _ = visual.enable_shadow(dev, s, theme);
+            let pad = visual.shadow_reach_px();
+            let _ = visual.sync_shadow(r, r.expand(pad), true);
             visual.resize_content(dev, w as f32, h as f32)?;
             let size = Vector2 { x: w as f32, y: h as f32 };
             visual.set_shape(size, Vector2 { x: 0.0, y: 0.0 }, RADIUS * s, None, 0.0, false)?;
@@ -251,7 +255,9 @@ impl Flyout {
 
     /// Paints the content (DIP coordinates from the flyout's corner).
     pub fn draw(&self, dev: &RenderDevice, text: &TextCache, theme: &Theme, f: impl FnOnce(&mut Painter)) -> Result<()> {
-        draw_on(self.visual.content_surface(), &dev.dwrite, text, theme, self.scale, f)
+        draw_on(self.visual.content_surface(), &dev.dwrite, text, theme, self.scale, |p| {
+            f(p);
+        })
     }
 
     /// Shows it, springing out of its button, and takes focus so a click

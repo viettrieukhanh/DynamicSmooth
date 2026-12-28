@@ -1,13 +1,14 @@
 //! The Notifications tab: what Windows' notification centre holds, grouped
 //! by app. Click opens the app, × dismisses (in Windows too).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 
 use super::listener::{Listener, has_package_identity};
-use super::store::{NotifItem, NotifStore, is_muted, muted_with};
+use super::store::{NotifItem, NotifStore, is_muted, muted_with, pick_target_hwnd};
 use crate::clipboard::panel::relative_time;
 use crate::config::Rgba;
 use crate::events::AppEvent;
@@ -33,6 +34,7 @@ const GLYPH_MUTE: char = '\u{E7ED}';
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NotifAction {
     Open(u32),
+    CopyOtp(u32),
     Dismiss(u32),
     DismissAll,
     /// Never pop up this item's app again.
@@ -67,6 +69,30 @@ pub fn list_height(groups: &[(String, Vec<&NotifItem>)]) -> f32 {
     groups.iter().map(|(_, v)| GROUP_H + v.len() as f32 * (ITEM_H + GAP)).sum()
 }
 
+/// Focuses an existing matching window (visible or cloaked), falling back to
+/// launching `aumid` or waking a running tray executable.
+pub fn open_target(aumid: &str, app: &str, hint: &str) {
+    let visible = crate::taskbar::winwatch::enum_tasks();
+    if let Some(hwnd) = pick_target_hwnd(&visible, aumid, app, hint) {
+        crate::taskbar::winwatch::activate(hwnd);
+        return;
+    }
+    let cloaked = crate::taskbar::winwatch::enum_cloaked_tasks();
+    if let Some(hwnd) = pick_target_hwnd(&cloaked, aumid, app, hint) {
+        crate::taskbar::winwatch::activate(hwnd);
+        return;
+    }
+    if !aumid.is_empty() && crate::taskbar::pins::launch_app(aumid) {
+        return;
+    }
+    for exe in crate::taskbar::winwatch::running_exes_matching(aumid, app) {
+        if crate::taskbar::pins::launch(&exe) {
+            return;
+        }
+    }
+    crate::log::debug(&format!("notifications: could not open target app='{app}' aumid='{aumid}'"));
+}
+
 pub struct NotifPanel {
     store: NotifStore,
     access: Access,
@@ -76,6 +102,7 @@ pub struct NotifPanel {
     is_open: bool,
     scroll: f32,
     clear_armed: Option<u64>,
+    avatars: HashMap<String, ID2D1Bitmap1>,
     popups: Vec<PopupKind>,
 }
 
@@ -91,7 +118,25 @@ impl NotifPanel {
             is_open: false,
             scroll: 0.0,
             clear_armed: None,
+            avatars: HashMap::new(),
             popups: Vec::new(),
+        }
+    }
+
+    fn load_avatars(&mut self, dev: &crate::render::device::RenderDevice) {
+        for item in &self.store.items {
+            if self.avatars.len() >= 32 {
+                break;
+            }
+            let Some(path) = &item.avatar else { continue };
+            if self.avatars.contains_key(path) {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(path)
+                && let Ok(art) = crate::render::image::decode_art(dev, &bytes, 64)
+            {
+                self.avatars.insert(path.clone(), art.bitmap);
+            }
         }
     }
 
@@ -99,7 +144,14 @@ impl NotifPanel {
         let known: HashSet<u32> = self.store.items.iter().map(|i| i.id).collect();
         let fresh = new_popups(&known, items, &ctx.cfg.notifications.muted_apps, self.primed);
         if ctx.cfg.popups.notifications {
-            self.popups.extend(fresh.iter().map(|i| PopupKind::Notification { app: i.app.clone(), title: i.title.clone() }));
+            self.popups.extend(fresh.iter().map(|i| PopupKind::Notification {
+                id: i.id,
+                aumid: i.aumid.clone(),
+                app: i.app.clone(),
+                title: i.title.clone(),
+                otp: super::otp::extract_otp(&i.title, &i.body),
+                avatar: i.avatar.clone(),
+            }));
         }
         if !fresh.is_empty() && !self.is_open {
             self.unread = true;
@@ -125,7 +177,7 @@ impl NotifPanel {
     fn draw_head(&self, p: &mut Painter, r: RectF, count: usize, hits: &mut Vec<HitRegion>) {
         let theme = p.theme.clone();
         let t = TextStyle { size: 13.0, weight: 700, color: theme.text, ..TextStyle::default() };
-        p.text("Notifications", RectF { w: 120.0, ..r }, &t);
+        p.text("Thông báo", RectF { w: 120.0, ..r }, &t);
         let c = TextStyle { size: 12.0, color: theme.subtext, ..TextStyle::default() };
         p.text(&count.to_string(), RectF { x: r.x + 104.0, w: 40.0, ..r }, &c);
         if count == 0 {
@@ -133,9 +185,9 @@ impl NotifPanel {
         }
         let armed = self.clear_armed.is_some_and(|t| tick_ms().saturating_sub(t) <= CLEAR_CONFIRM_MS);
         let (label, w, fg, bg) = if armed {
-            ("Clear all?", 84.0, DANGER, Rgba(DANGER.0, DANGER.1, DANGER.2, 0x33))
+            ("Xóa hết?", 84.0, DANGER, Rgba(DANGER.0, DANGER.1, DANGER.2, 0x33))
         } else {
-            ("Clear all", 72.0, theme.subtext, Rgba(theme.text.0, theme.text.1, theme.text.2, 0x14))
+            ("Xóa hết", 72.0, theme.subtext, Rgba(theme.text.0, theme.text.1, theme.text.2, 0x14))
         };
         let b = RectF { x: r.x + r.w - w, w, ..r };
         p.round_rect(b, r.h / 2.0, bg);
@@ -146,17 +198,40 @@ impl NotifPanel {
 
     fn draw_item(&self, p: &mut Painter, r: RectF, it: &NotifItem, now: i64, hits: &mut Vec<HitRegion>) {
         let theme = p.theme.clone();
-        p.round_rect(r, 12.0, Rgba(theme.text.0, theme.text.1, theme.text.2, 0x12));
+        p.glass_card(r, 12.0);
         hits.push(HitRegion { rect: r, action: Action::Notif(NotifAction::Open(it.id)), drag: false });
-        let x = r.x + 12.0;
-        let w = r.w - 12.0 - 94.0;
+        let otp = super::otp::extract_otp(&it.title, &it.body);
+        let otp_w = if let Some(code) = &otp {
+            let label = format!("Chép {code}");
+            let st = TextStyle { size: 11.0, weight: 600, mono: true, ..TextStyle::default() };
+            (p.text_width(&label, &st) + 16.0).max(74.0)
+        } else {
+            0.0
+        };
+        let avatar_bmp = it.avatar.as_ref().and_then(|path| self.avatars.get(path));
+        let x = if let Some(bmp) = avatar_bmp {
+            let av = RectF { x: r.x + 10.0, y: r.y + (r.h - 36.0) / 2.0, w: 36.0, h: 36.0 };
+            p.image(bmp, av, 10.0);
+            r.x + 54.0
+        } else {
+            r.x + 12.0
+        };
+        let right_pad = if otp_w > 0.0 { 94.0 + otp_w + 8.0 } else { 94.0 };
+        let w = (r.x + r.w - right_pad - x).max(0.0);
         let title = TextStyle { size: 12.5, weight: 700, color: theme.text, ..TextStyle::default() };
         p.text(&it.title, RectF { x, y: r.y + 8.0, w, h: 18.0 }, &title);
         let body = TextStyle { size: 12.0, color: theme.subtext, ..TextStyle::default() };
         let line = it.body.lines().next().unwrap_or("");
         p.text(line, RectF { x, y: r.y + 28.0, w, h: 18.0 }, &body);
         let age = TextStyle { size: 11.0, color: theme.subtext, align: Align::Right, ..TextStyle::default() };
-        p.text(&relative_time(now, it.at_ms), RectF { x: r.x + r.w - 94.0, y: r.y + 8.0, w: 30.0, h: 18.0 }, &age);
+        p.text(&relative_time(now, it.at_ms), RectF { x: r.x + r.w - 114.0, y: r.y + 8.0, w: 50.0, h: 18.0 }, &age);
+        if let Some(code) = &otp {
+            let btn = RectF { x: r.x + r.w - 64.0 - otp_w, y: r.y + 26.0, w: otp_w, h: 22.0 };
+            p.round_rect(btn, 11.0, Rgba(theme.accent.0, theme.accent.1, theme.accent.2, 0x30));
+            let st = TextStyle { size: 11.0, weight: 700, color: theme.accent, align: Align::Center, mono: true, ..TextStyle::default() };
+            p.text(&format!("Chép {code}"), btn, &st);
+            hits.push(HitRegion { rect: btn, action: Action::Notif(NotifAction::CopyOtp(it.id)), drag: false });
+        }
         let mute = RectF { x: r.x + r.w - 58.0, y: r.y + 4.0, w: 26.0, h: 26.0 };
         p.icon(GLYPH_MUTE, mute, 11.0, theme.subtext);
         hits.push(HitRegion { rect: mute, action: Action::Notif(NotifAction::Mute(it.id)), drag: false });
@@ -171,33 +246,35 @@ impl Panel for NotifPanel {
         PanelId::Notifications
     }
 
-    fn on_open(&mut self, _ctx: &mut Ctx) {
+    fn on_open(&mut self, ctx: &mut Ctx) {
         self.is_open = true;
         self.unread = false;
+        self.load_avatars(ctx.dev);
     }
 
     fn on_close(&mut self, _ctx: &mut Ctx) {
         self.is_open = false;
         self.clear_armed = None;
+        self.avatars.clear();
     }
 
     fn draw(&mut self, p: &mut Painter, area: RectF, hits: &mut Vec<HitRegion>) {
         match self.access {
             Access::NoIdentity => {
-                self.draw_message(p, RectF { h: area.h - 40.0, ..area }, "Notifications need your permission", "Windows asks once; PixelPerch then restarts");
+                self.draw_message(p, RectF { h: area.h - 40.0, ..area }, "Thông báo cần quyền truy cập", "Windows sẽ hỏi một lần; sau đó PixelPerch tự khởi động lại");
                 let accent = p.theme.accent;
-                let b = RectF { x: area.x + (area.w - 92.0) / 2.0, y: area.y + area.h / 2.0 + 24.0, w: 92.0, h: 30.0 };
+                let b = RectF { x: area.x + (area.w - 104.0) / 2.0, y: area.y + area.h / 2.0 + 24.0, w: 104.0, h: 30.0 };
                 p.round_rect(b, 15.0, accent);
                 let ink = Rgba(0x10, 0x10, 0x12, 0xFF);
-                p.text("Set up", b, &TextStyle { size: 12.5, weight: 700, color: ink, align: Align::Center, ..TextStyle::default() });
+                p.text("Thiết lập", b, &TextStyle { size: 12.5, weight: 700, color: ink, align: Align::Center, ..TextStyle::default() });
                 hits.push(HitRegion { rect: b, action: Action::Notif(NotifAction::SetUp), drag: false });
                 return;
             }
             Access::SettingUp => {
-                return self.draw_message(p, area, "Setting up", "Say Yes when Windows asks");
+                return self.draw_message(p, area, "Đang thiết lập", "Chọn Có (Yes) khi Windows hỏi");
             }
             Access::Denied => {
-                return self.draw_message(p, area, "Notification access is off", "Allow it in Windows Settings › Privacy & security › Notifications");
+                return self.draw_message(p, area, "Quyền đọc thông báo đang tắt", "Bật trong Windows Settings › Quyền riêng tư & bảo mật › Thông báo");
             }
             Access::Waiting | Access::Allowed => {}
         }
@@ -205,7 +282,7 @@ impl Panel for NotifPanel {
         self.draw_head(p, RectF { h: HEAD_H, ..area }, self.store.items.len(), hits);
         let list = RectF { y: area.y + HEAD_H + 8.0, h: area.h - HEAD_H - 8.0, ..area };
         if groups.is_empty() {
-            return self.draw_message(p, list, "You're all caught up", "New notifications from your apps show up here");
+            return self.draw_message(p, list, "Không có thông báo mới", "Thông báo mới từ các ứng dụng sẽ hiện ở đây");
         }
         self.scroll = self.scroll.clamp(0.0, (list_height(&groups) - list.h).max(0.0));
         let now = now_unix_ms();
@@ -226,7 +303,7 @@ impl Panel for NotifPanel {
         }
         p.pop_clip();
         // Rows scrolled out of view must not take clicks.
-        hits.retain(|h| !matches!(h.action, Action::Notif(NotifAction::Open(_) | NotifAction::Dismiss(_) | NotifAction::Mute(_)))
+        hits.retain(|h| !matches!(h.action, Action::Notif(NotifAction::Open(_) | NotifAction::CopyOtp(_) | NotifAction::Dismiss(_) | NotifAction::Mute(_)))
             || (h.rect.y + h.rect.h > list.y && h.rect.y < list.y + list.h));
     }
 
@@ -235,11 +312,13 @@ impl Panel for NotifPanel {
         match *a {
             NotifAction::Open(id) => {
                 if let Some(i) = self.store.items.iter().find(|i| i.id == id) {
-                    // Checked and opened as a shell item, never as an
-                    // explorer.exe command line.
-                    if !i.aumid.is_empty() {
-                        crate::taskbar::pins::launch_app(&i.aumid);
-                    }
+                    open_target(&i.aumid, &i.app, &i.title);
+                    ctx.tx.send(AppEvent::CloseIsland);
+                }
+            }
+            NotifAction::CopyOtp(id) => {
+                if let Some(code) = self.store.items.iter().find(|i| i.id == id).and_then(|i| super::otp::extract_otp(&i.title, &i.body)) {
+                    let _ = crate::clipboard::watch::write(ctx.hwnd, crate::clipboard::watch::Payload::Text(&code));
                 }
             }
             NotifAction::Dismiss(id) => {
@@ -292,6 +371,9 @@ impl Panel for NotifPanel {
             AppEvent::Notifications(items) if ctx.cfg.notifications.enabled => {
                 self.access = Access::Allowed;
                 self.take_list(items, ctx);
+                if self.is_open {
+                    self.load_avatars(ctx.dev);
+                }
                 true
             }
             _ => false,
@@ -331,7 +413,7 @@ mod tests {
     use super::*;
 
     fn n(id: u32, app: &str) -> NotifItem {
-        NotifItem { id, aumid: String::new(), app: app.into(), title: "t".into(), body: String::new(), at_ms: id as i64 }
+        NotifItem { id, aumid: String::new(), app: app.into(), title: "t".into(), body: String::new(), at_ms: id as i64, avatar: None }
     }
 
     #[test]

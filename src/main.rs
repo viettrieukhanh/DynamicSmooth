@@ -2,10 +2,9 @@
 // Modules are wired up task by task; remove this allow in Task 17.
 #![allow(dead_code)]
 
-mod ai;
+mod agent;
 mod app;
 mod autostart;
-mod calendar;
 mod clipboard;
 mod controls;
 mod notes;
@@ -29,14 +28,9 @@ mod popups;
 mod presence;
 mod preview;
 mod render;
-mod screentime;
-mod search;
-mod taskmgr;
 mod tools;
 mod ui;
-mod update;
 mod wallpaper;
-mod widgets;
 mod window;
 
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM};
@@ -72,8 +66,15 @@ pub fn ui_thread() -> Result<DispatcherQueueController> {
 fn run() -> Result<()> {
     // `pixelperch.exe --settings` opens the Settings window.
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "--agent-hook") {
+        std::process::exit(agent::run_hook());
+    }
     // `pixelperch.exe --watchdog <pid>` restores Windows' taskbar if that
     // process dies while it is hidden. Not a second instance of the app.
+    if let Some(pid) = taskbar::watchdog::launch_pid(&args) {
+        taskbar::watchdog::launch(pid);
+        return Ok(());
+    }
     if let Some(pid) = taskbar::watchdog::watchdog_pid(&args) {
         taskbar::watchdog::run(pid);
         return Ok(());

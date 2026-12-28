@@ -2,26 +2,41 @@
 //! Pure logic; the Win32 side lives in `app.rs`.
 
 use crate::config::{Dodge, Idle, IslandCfg};
-use crate::layout::{RectI, SizeClass};
+use crate::layout::{RectI, SizeClass, island_rect};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Presence {
     /// Not shown at all (fullscreen app, with `hide_in_fullscreen`).
     Hidden,
-    /// A thin line at the top edge (a maximized window is under the island).
+    /// Hidden at rest because a window overlaps or is maximized under the island.
+    Dodged,
+    /// A thin line at the top edge (a window overlaps with `dodge = "slim"`).
     Slim,
     Normal,
 }
 
 /// Decides how the island shows given what is on its monitor.
-pub fn presence(fullscreen: bool, maximized: bool, cfg: &IslandCfg) -> Presence {
+pub fn presence(fullscreen: bool, overlapped: bool, cfg: &IslandCfg) -> Presence {
     if fullscreen && cfg.hide_in_fullscreen {
         return Presence::Hidden;
     }
-    if (fullscreen || maximized) && cfg.dodge == Dodge::Slim {
-        return Presence::Slim;
+    if fullscreen || overlapped {
+        return match cfg.dodge {
+            Dodge::Hide => Presence::Dodged,
+            Dodge::Slim => Presence::Slim,
+            Dodge::Off => Presence::Normal,
+        };
     }
     Presence::Normal
+}
+
+/// Area around the resting island (physical px) used for window-overlap detection.
+/// Independent of `Presence` so hiding and showing cannot oscillate.
+pub fn dodge_zone(screen: RectI, scale: f32, cfg: &IslandCfg) -> RectI {
+    let pad = (4.0 * scale).round() as i32;
+    island_rect(screen, scale, cfg, SizeClass::Collapsed)
+        .union(&island_rect(screen, scale, cfg, SizeClass::Idle))
+        .expand(pad)
 }
 
 /// The size the island takes while closed; `live` is whether something
@@ -91,6 +106,7 @@ mod tests {
 
     #[test]
     fn fullscreen_without_hide_falls_back_to_dodge() {
+        assert_eq!(presence(true, false, &cfg(false, Dodge::Hide)), Presence::Dodged);
         assert_eq!(presence(true, false, &cfg(false, Dodge::Slim)), Presence::Slim);
         assert_eq!(presence(true, false, &cfg(false, Dodge::Off)), Presence::Normal);
     }
@@ -105,10 +121,19 @@ mod tests {
     }
 
     #[test]
-    fn maximized_goes_slim_unless_dodge_off() {
+    fn overlapped_dodges_according_to_setting() {
+        assert_eq!(presence(false, true, &cfg(true, Dodge::Hide)), Presence::Dodged);
         assert_eq!(presence(false, true, &cfg(true, Dodge::Slim)), Presence::Slim);
         assert_eq!(presence(false, true, &cfg(true, Dodge::Off)), Presence::Normal);
-        assert_eq!(presence(false, false, &cfg(true, Dodge::Slim)), Presence::Normal);
+        assert_eq!(presence(false, false, &cfg(true, Dodge::Hide)), Presence::Normal);
+    }
+
+    #[test]
+    fn dodge_zone_pads_resting_island_area() {
+        let screen = RectI { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let z = dodge_zone(screen, 1.0, &IslandCfg::default());
+        assert!(z.contains(960, 10));
+        assert!(z.left <= 860 && z.right >= 1060);
     }
 
     #[test]

@@ -18,11 +18,11 @@ const SCALE: f32 = 200.0 / 96.0;
 /// The longest side of a picture: posters would fill the memory.
 const LONGEST: f32 = 6000.0;
 
-pub const LOCKED: &str = "That file has a password";
+pub const LOCKED: &str = "Tệp này có đặt mật khẩu";
 
 fn why(e: &Error) -> String {
     log::debug(&format!("pdf: {e}"));
-    if e.code() == ERROR_WRONG_PASSWORD.to_hresult() { LOCKED } else { "That PDF can't be read" }.into()
+    if e.code() == ERROR_WRONG_PASSWORD.to_hresult() { LOCKED } else { "Không thể đọc tệp PDF này" }.into()
 }
 
 fn open(file: &Path) -> std::result::Result<PdfDocument, String> {

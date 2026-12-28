@@ -26,9 +26,9 @@ use super::host::{DATA_ICON_RECT, FIRST_REGISTERED, Icon, OwnedIcon, QUERY_SIZE}
 use super::parse::{TrayId, icon_query};
 use super::settings::{IconSetting, read_look};
 use super::wide_handle;
+use crate::controls::system as sys;
 use crate::events::WM_APP_TRAY;
 use crate::log;
-use crate::taskmgr::sys;
 use windows::core::{Result, w};
 
 /// How long Explorer gets to answer each question.
@@ -230,7 +230,7 @@ fn holds(explorer: HWND, hwnd: u32, uid: u32) -> bool {
 /// (admin apps' paths can't be read, their names can).
 fn all_windows() -> Vec<Owner> {
     let names: std::collections::HashMap<u32, String> =
-        sys::ProcReader::default().read().into_iter().map(|p| (p.id.pid, p.image)).collect();
+        sys::ProcReader::default().read().into_iter().map(|p| (p.pid, p.image)).collect();
     let mut out = Vec::new();
     for parent in [None, Some(HWND_MESSAGE)] {
         let mut after = None;

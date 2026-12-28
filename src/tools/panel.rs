@@ -11,14 +11,13 @@ use super::convert::{self, Kind, Outcome, To};
 use super::documents::{self, Engine};
 use super::{News, choose, libre};
 use crate::config::Rgba;
-use crate::controls::system;
+use crate::controls::system::{self, show_in_folder};
 use crate::events::AppEvent;
 use crate::layout::RectF;
 use crate::log;
 use crate::panels::{Ctx, Panel, PanelId};
 use crate::popups::PopupKind;
 use crate::render::image::upload_pbgra;
-use crate::search::shell::show_in_folder;
 use crate::ui::hit::{Action, HitRegion};
 use crate::ui::painter::{Align, Painter, TextStyle};
 
@@ -99,31 +98,31 @@ fn file_name(path: &str) -> String {
 fn called(kind: Kind, files: &[String]) -> String {
     match (files, kind) {
         ([one], _) => file_name(one),
-        (many, Kind::Picture) => format!("{} pictures", many.len()),
-        (many, Kind::Sound) => format!("{} sound files", many.len()),
-        (many, Kind::Video) => format!("{} videos", many.len()),
-        (many, Kind::Document) => format!("{} documents", many.len()),
-        (many, Kind::Pdf) => format!("{} PDFs", many.len()),
-        (many, Kind::Sheet) => format!("{} spreadsheets", many.len()),
-        (many, Kind::Slides) => format!("{} presentations", many.len()),
+        (many, Kind::Picture) => format!("{} ảnh", many.len()),
+        (many, Kind::Sound) => format!("{} tệp âm thanh", many.len()),
+        (many, Kind::Video) => format!("{} video", many.len()),
+        (many, Kind::Document) => format!("{} tài liệu", many.len()),
+        (many, Kind::Pdf) => format!("{} tệp PDF", many.len()),
+        (many, Kind::Sheet) => format!("{} bảng tính", many.len()),
+        (many, Kind::Slides) => format!("{} bài trình chiếu", many.len()),
     }
 }
 
-/// "Saved as holiday.jpg", or "4 files saved".
+/// "Đã lưu holiday.jpg", hoặc "Đã lưu 4 tệp".
 fn made_text(made: &[String]) -> String {
     match made {
-        [one] => format!("Saved as {}", file_name(one)),
-        many => format!("{} files saved", many.len()),
+        [one] => format!("Đã lưu {}", file_name(one)),
+        many => format!("Đã lưu {} tệp", many.len()),
     }
 }
 
 /// What to say below it: which weren't converted, if any.
 fn rest_text(o: &Outcome) -> String {
     match o.failed.as_slice() {
-        [] if o.stopped => "Stopped; the rest wasn't converted".into(),
-        [] => "Next to the original, which is unchanged".into(),
-        [one] => format!("Not converted: {}", file_name(one)),
-        many => format!("Not converted: {} and {} more", file_name(&many[0]), many.len() - 1),
+        [] if o.stopped => "Đã dừng; các tệp còn lại chưa chuyển".into(),
+        [] => "Nằm cạnh tệp gốc (tệp gốc giữ nguyên)".into(),
+        [one] => format!("Không chuyển được: {}", file_name(one)),
+        many => format!("Không chuyển được: {} và {} tệp nữa", file_name(&many[0]), many.len() - 1),
     }
 }
 
@@ -135,7 +134,7 @@ impl ToolsPanel {
     /// Takes new files in, unless it is busy.
     fn take_files(&mut self, files: &[String]) {
         if matches!(self.work, Work::Running { .. }) {
-            self.trouble = Some("Wait for this one first".into());
+            self.trouble = Some("Hãy chờ tác vụ hiện tại xong trước".into());
             return;
         }
         match convert::together(files) {
@@ -144,7 +143,7 @@ impl ToolsPanel {
                 self.work = Work::Ready { kind, files };
                 self.trouble = None;
             }
-            None => self.trouble = Some("That kind of file can't be converted".into()),
+            None => self.trouble = Some("Định dạng tệp này không hỗ trợ chuyển đổi".into()),
         }
     }
 
@@ -177,10 +176,10 @@ impl ToolsPanel {
             return false;
         }
         let Work::Running { kind, files, .. } = std::mem::take(&mut self.work) else { return false };
-        let note = |glyph, title: &str, detail| PopupKind::Note { glyph, title: title.into(), detail };
+        let note = |glyph, title: &str, detail| PopupKind::Note { glyph, title: title.into(), detail, target: None };
         self.trouble = None;
         if !o.made.is_empty() {
-            let title = if o.failed.is_empty() { "Converted" } else { "Not all converted" };
+            let title = if o.failed.is_empty() { "Đã chuyển đổi" } else { "Chưa chuyển được hết" };
             self.popups.push(note(GLYPH_DONE, title, made_text(&o.made)));
             self.work = Work::Done(o.clone());
             return true;
@@ -188,7 +187,7 @@ impl ToolsPanel {
         // Another format may still work. Stopped by hand: no words.
         self.work = Work::Ready { kind, files };
         if !o.stopped {
-            self.popups.push(note(GLYPH_TROUBLE, "Not converted", o.why.clone()));
+            self.popups.push(note(GLYPH_TROUBLE, "Không chuyển được", o.why.clone()));
             self.trouble = Some(o.why.clone());
         }
         true
@@ -196,19 +195,19 @@ impl ToolsPanel {
 
     fn draw_shots(&self, p: &mut Painter, r: RectF, hits: &mut Vec<HitRegion>) {
         let theme = p.theme.clone();
-        head(p, r, "Screenshot");
+        head(p, r, "Chụp màn hình");
         let inner = r.inset(PAD);
         let st = TextStyle { size: 11.0, color: theme.subtext, align: Align::Right, ..TextStyle::default() };
         p.text(&self.key, RectF { h: HEAD, w: inner.w - 28.0, ..inner }, &st);
         corner(p, r, GLYPH_FOLDER, 13.0, ToolAction::Folder, hits);
         let y = inner.y + HEAD + 8.0;
         let w = (inner.w - GAP) / 2.0;
-        button(p, RectF { x: inner.x, y, w, h: BUTTON_H }, Some(GLYPH_AREA), "Area", ToolAction::Area, hits);
-        button(p, RectF { x: inner.x + w + GAP, y, w, h: BUTTON_H }, Some(GLYPH_SCREEN), "Screen", ToolAction::Screen, hits);
+        button(p, RectF { x: inner.x, y, w, h: BUTTON_H }, Some(GLYPH_AREA), "Vùng chọn", ToolAction::Area, hits);
+        button(p, RectF { x: inner.x + w + GAP, y, w, h: BUTTON_H }, Some(GLYPH_SCREEN), "Toàn màn", ToolAction::Screen, hits);
         let row = RectF { y: y + BUTTON_H + 10.0, h: inner.y + inner.h - y - BUTTON_H - 10.0, ..inner };
         if self.shots.is_empty() {
             let st = TextStyle { size: 12.0, align: Align::Center, ..st };
-            p.text("The last ones show here", row, &st);
+            p.text("Ảnh chụp gần đây hiện ở đây", row, &st);
             return;
         }
         let tw = (row.w - GAP * (SHOWN as f32 - 1.0)) / SHOWN as f32;
@@ -222,7 +221,7 @@ impl ToolsPanel {
 
     fn draw_convert(&self, p: &mut Painter, r: RectF, hits: &mut Vec<HitRegion>) {
         let theme = p.theme.clone();
-        head(p, r, "Convert files");
+        head(p, r, "Chuyển đổi tệp");
         let all = r.inset(PAD);
         let inner = RectF { y: all.y + HEAD + 8.0, h: all.h - HEAD - 8.0, ..all };
         let name = TextStyle { size: 13.0, weight: 600, color: theme.text, ..TextStyle::default() };
@@ -234,24 +233,24 @@ impl ToolsPanel {
             Work::Empty => {
                 p.icon(GLYPH_FILES, RectF { h: 30.0, ..inner }, 20.0, theme.subtext);
                 let mid = TextStyle { align: Align::Center, ..soft };
-                p.text(trouble.unwrap_or("Drop pictures, videos or documents here"), line(34.0), &mid);
+                p.text(trouble.unwrap_or("Thả ảnh, video hoặc tài liệu vào đây"), line(34.0), &mid);
                 let w = 124.0;
-                button(p, RectF { x: foot.x + (foot.w - w) / 2.0, w, ..foot }, None, "Choose files", ToolAction::Choose, hits);
+                button(p, RectF { x: foot.x + (foot.w - w) / 2.0, w, ..foot }, None, "Chọn tệp", ToolAction::Choose, hits);
             }
             Work::Ready { kind, files } => {
                 corner(p, r, GLYPH_CLOSE, 11.0, ToolAction::Clear, hits);
                 p.text(&called(*kind, files), line(0.0), &name);
                 let missing = kind.is_document() && self.engine.is_none();
                 let hint = match kind {
-                    Kind::Pdf if missing => "Into Word it needs Office or LibreOffice",
-                    _ if missing => "Needs Office or LibreOffice (free)",
-                    Kind::Picture if files.len() > 1 => "Make them… (one PDF for all)",
-                    _ => "Make it…",
+                    Kind::Pdf if missing => "Chuyển sang Word cần Office hoặc LibreOffice",
+                    _ if missing => "Cần Office hoặc LibreOffice (miễn phí)",
+                    Kind::Picture if files.len() > 1 => "Chuyển thành… (gộp 1 PDF cho tất cả)",
+                    _ => "Chuyển thành…",
                 };
                 p.text(trouble.unwrap_or(hint), line(20.0), &soft);
                 let (mut x, mut y) = (inner.x, inner.y + 46.0);
                 let offers = convert::offers(*kind, files, self.engine).into_iter().map(|to| (to.label(), ToolAction::Convert(to)));
-                for (label, action) in offers.chain(missing.then_some(("Get LibreOffice", ToolAction::GetLibre))) {
+                for (label, action) in offers.chain(missing.then_some(("Tải LibreOffice", ToolAction::GetLibre))) {
                     let w = p.text_width(label, &name).ceil() + 2.0 * CHIP_PAD;
                     if x + w > inner.x + inner.w {
                         (x, y) = (inner.x, y + CHIP_H + 6.0);
@@ -262,18 +261,18 @@ impl ToolsPanel {
             }
             Work::Running { to, part, kind, files, .. } => {
                 p.text(&called(*kind, files), line(0.0), &name);
-                let how_far = format!("To {}  ·  {}%", to.label(), (part * 100.0) as u32);
+                let how_far = format!("Sang {}  ·  {}%", to.label(), (part * 100.0) as u32);
                 p.text(trouble.unwrap_or(&how_far), line(20.0), &soft);
                 p.progress(RectF { y: inner.y + 50.0, h: 6.0, ..inner }, *part, theme.accent);
-                button(p, RectF { w: 86.0, ..foot }, None, "Cancel", ToolAction::Cancel, hits);
+                button(p, RectF { w: 86.0, ..foot }, None, "Hủy", ToolAction::Cancel, hits);
             }
             Work::Done(o) => {
                 corner(p, r, GLYPH_CLOSE, 11.0, ToolAction::Clear, hits);
                 p.text(&made_text(&o.made), line(0.0), &name);
                 p.text(trouble.unwrap_or(&rest_text(o)), line(20.0), &soft);
                 let w = (foot.w - GAP) / 2.0;
-                button(p, RectF { w, ..foot }, Some(GLYPH_FOLDER), "Show it", ToolAction::Show, hits);
-                button(p, RectF { x: foot.x + w + GAP, w, ..foot }, None, "More files", ToolAction::Choose, hits);
+                button(p, RectF { w, ..foot }, Some(GLYPH_FOLDER), "Mở thư mục", ToolAction::Show, hits);
+                button(p, RectF { x: foot.x + w + GAP, w, ..foot }, None, "Chọn tệp khác", ToolAction::Choose, hits);
             }
         }
     }
@@ -335,6 +334,7 @@ impl Panel for ToolsPanel {
 
     fn on_close(&mut self, _ctx: &mut Ctx) {
         self.trouble = None;
+        self.shots.clear();
     }
 
     fn draw(&mut self, p: &mut Painter, area: RectF, hits: &mut Vec<HitRegion>) {
@@ -444,7 +444,7 @@ mod tests {
         assert!(!t.on_progress(3, 0.9) && t.on_progress(4, 0.5));
         assert!(!t.on_converted(3, &Outcome { made: s(&["D:\\x.mp3"]), ..Default::default() }));
         assert!(t.on_converted(4, &Outcome { made: s(&["D:\\a.mp3"]), ..Default::default() }));
-        assert!(matches!(&t.work, Work::Done(o) if made_text(&o.made) == "Saved as a.mp3"));
+        assert!(matches!(&t.work, Work::Done(o) if made_text(&o.made) == "Đã lưu a.mp3"));
         assert_eq!(t.popups.len(), 1);
     }
 
@@ -462,11 +462,11 @@ mod tests {
     #[test]
     fn several_files_are_counted() {
         assert_eq!(called(Kind::Picture, &s(&["D:\\a.png"])), "a.png");
-        assert_eq!(called(Kind::Video, &s(&["a.mp4", "b.mp4"])), "2 videos");
-        assert_eq!(made_text(&s(&["a", "b", "c"])), "3 files saved");
+        assert_eq!(called(Kind::Video, &s(&["a.mp4", "b.mp4"])), "2 video");
+        assert_eq!(made_text(&s(&["a", "b", "c"])), "Đã lưu 3 tệp");
         let o = |failed: &[&str], stopped| rest_text(&Outcome { made: s(&["a"]), failed: s(failed), stopped, ..Default::default() });
-        assert_eq!(o(&["D:\\x.png", "D:\\y.png"], false), "Not converted: x.png and 1 more");
-        assert!(o(&[], true).starts_with("Stopped"));
+        assert_eq!(o(&["D:\\x.png", "D:\\y.png"], false), "Không chuyển được: x.png và 1 tệp nữa");
+        assert!(o(&[], true).starts_with("Đã dừng"));
     }
 
     #[test]

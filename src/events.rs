@@ -33,6 +33,16 @@ pub const WM_APP_PICKER: u32 = WM_APP + 10;
 
 /// End the app (once nothing of it is running any more).
 pub const WM_APP_QUIT: u32 = WM_APP + 11;
+/// Posted by `--agent-hook` after updating `data\agent.json`.
+pub const WM_APP_AGENT: u32 = WM_APP + 12;
+/// Syncs text and selection from the hidden Win32 `EDIT` proxy.
+pub const WM_APP_EDIT_SYNC: u32 = WM_APP + 13;
+/// Esc pressed inside the `EDIT` proxy.
+pub const WM_APP_EDIT_ESC: u32 = WM_APP + 14;
+/// Navigation or Ctrl+Backspace key handled on the active panel from the `EDIT` proxy.
+pub const WM_APP_EDIT_KEY: u32 = WM_APP + 15;
+/// Posted by the `Win+V` hook when the user presses `Win+V`.
+pub const WM_APP_CLIPBOARD_HOTKEY: u32 = WM_APP + 16;
 
 #[derive(Debug)]
 pub enum AppEvent {
@@ -45,30 +55,18 @@ pub enum AppEvent {
     MicMuted(bool),
     CapsLock(bool),
     Brightness(u8),
-    BluetoothConnected { name: String, battery: Option<u8> },
+    Bluetooth {
+        name: String,
+        connected: bool,
+        battery: Option<u8>,
+        kind: crate::controls::bluetooth::BtKind,
+    },
     /// The default audio device changed; re-bind volume watchers.
     AudioDeviceChanged,
     /// The media session to show changed (None: nothing is playing anywhere).
     Media(Option<crate::music::MediaSnapshot>),
-    /// Lyrics for (title, artist); empty when none were found.
-    Lyrics { key: (String, String), lines: Vec<crate::music::lyrics::LyricLine> },
-    /// The weather at `place` (as the user typed it), or why there is none.
-    Weather { place: String, answer: Result<crate::widgets::weather::Report, crate::widgets::weather::Trouble> },
-    /// The wait for this run of the timer is over.
-    TimerEnded(u64),
-    /// A reminder's time has come.
-    ReminderDue,
-    /// The followed calendars were fetched again.
-    CalendarsChanged,
-    /// A calendar event starts soon (local minutes).
-    EventSoon { what: String, at: i64 },
-    Wallpaper(crate::wallpaper::News),
     /// The colours taken from the desktop's picture are others now.
     WallpaperColours,
-    /// Time to see whether there is a new picture of the day.
-    DailyWallpaper,
-    /// A task manager sample (only while the task manager panel is open).
-    TaskSample(crate::taskmgr::sampler::SystemSample),
     /// The Windows clipboard changed (read it on the UI thread).
     ClipboardChanged,
     /// Every notification Windows currently holds.
@@ -77,12 +75,16 @@ pub enum AppEvent {
     NotificationAccess(bool),
     /// Quick Controls state (only while that tab is open).
     Controls(crate::controls::service::ControlsState),
+    /// Active network connection changed (LAN, Wi-Fi, offline, name).
+    NetworkChanged(crate::controls::network::NetworkStatus),
     /// A command picked from the dock's own menu (as from the tray icon's).
     Run(crate::window::tray::TrayCommand),
     /// The dock's battery was clicked: open the notch's Quick Controls.
     OpenControls,
-    /// Found by the Search tab's background threads.
-    Search(crate::search::News),
+    /// An Antigravity hook updated `data\agent.json`.
+    AgentChanged,
+    /// Background `agy usage --json` quota check completed.
+    AgentQuota(Result<crate::agent::QuotaSnapshot, String>),
     /// A file was loaded for the preview.
     Preview(crate::preview::News),
     /// For the Tools tab.
@@ -93,8 +95,6 @@ pub enum AppEvent {
     Screenshot { whole: bool },
     /// The open tab is done (something was opened from it).
     CloseIsland,
-    /// What looking for an update has found.
-    Update(crate::update::Status),
     /// Notifications were set up from their tab, or not.
     Identity(crate::setup::identity::Outcome),
     /// An app added, changed or removed a tray icon.

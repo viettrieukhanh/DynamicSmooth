@@ -2,7 +2,6 @@
 //! controls — browsers, Spotify, media players), its timeline, and the panel.
 
 pub mod empty;
-pub mod lyrics;
 pub mod panel;
 pub mod session;
 pub mod timeline;

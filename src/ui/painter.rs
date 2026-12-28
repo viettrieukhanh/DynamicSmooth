@@ -122,6 +122,11 @@ pub fn draw_on<F: FnOnce(&mut Painter)>(
     }
 }
 
+pub fn is_light_theme(theme: &Theme) -> bool {
+    let Rgba(r, g, b, _) = theme.text;
+    0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b) < 128.0
+}
+
 impl Painter<'_> {
     fn set(&self, c: Rgba) {
         unsafe { self.brush.SetColor(&d2d_color(c)) }
@@ -147,7 +152,7 @@ impl Painter<'_> {
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
                     size,
-                    w!("en-us"),
+                    w!("vi-vn"),
                 )
                 .ok()?;
             let _ = f.SetTextAlignment(match align {
@@ -174,6 +179,25 @@ impl Painter<'_> {
         self.set(c);
         let rr = D2D1_ROUNDED_RECT { rect: d2d_rect(r), radiusX: radius, radiusY: radius };
         unsafe { self.ctx.FillRoundedRectangle(&rr, &self.brush) }
+    }
+
+    pub fn stroke_round_rect(&mut self, r: RectF, radius: f32, width: f32, c: Rgba) {
+        self.set(c);
+        let rr = D2D1_ROUNDED_RECT { rect: d2d_rect(r), radiusX: radius, radiusY: radius };
+        unsafe { self.ctx.DrawRoundedRectangle(&rr, &self.brush, width, None) }
+    }
+
+    /// Unified translucent card with a delicate 1px specular border.
+    pub fn glass_card(&mut self, r: RectF, radius: f32) {
+        let light = is_light_theme(self.theme);
+        let fill = if light {
+            Rgba(0xFF, 0xFF, 0xFF, 0x50)
+        } else {
+            Rgba(self.theme.text.0, self.theme.text.1, self.theme.text.2, 0x0D)
+        };
+        let border = if light { Rgba(0x00, 0x00, 0x00, 0x12) } else { Rgba(0xFF, 0xFF, 0xFF, 0x12) };
+        self.round_rect(r, radius, fill);
+        self.stroke_round_rect(r.inset(0.5), (radius - 0.5).max(0.0), 1.0, border);
     }
 
     /// Clips drawing to `r` until `pop_clip`.

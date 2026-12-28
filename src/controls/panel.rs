@@ -6,6 +6,7 @@
 use windows::Win32::System::SystemInformation::GetTickCount64;
 
 use super::access::AccessItem;
+use super::network::NetworkKind;
 use super::project::{self, ProjectMode};
 use super::service::{ControlAction, ControlsState, DetailKind, Service};
 use super::system::KEYS_CAST;
@@ -20,6 +21,7 @@ use crate::ui::painter::{Align, Painter, TextStyle};
 pub enum Slider {
     Volume,
     Brightness,
+    App(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,12 +48,15 @@ pub enum CtlAction {
     Slide(Slider, f32, bool),
     SpeakerMute,
     ShowOutputs,
+    OpenMixer,
+    AppMute(u32),
     PickOutput(usize),
     /// The tile's switch.
     Toggle(TileId),
     /// The tile's › part, or a tile that opens something.
     More(TileId),
     Page(usize),
+    Network,
     Settings,
     /// Back from an in-island page to the tiles.
     Back,
@@ -99,13 +104,13 @@ fn wifi_rows(st: &ControlsState, pending: Option<&str>) -> Vec<DetailRow> {
         .enumerate()
         .map(|(i, n)| {
             let sub = match (pending == Some(n.ssid.as_str()), n.connected, n.secure) {
-                (true, _, _) => "Working on it…",
-                (_, true, true) => "Connected, secured",
-                (_, true, false) => "Connected",
-                (_, false, true) => "Secured",
-                (_, false, false) => "Open",
+                (true, _, _) => "Đang xử lý…",
+                (_, true, true) => "Đã kết nối, có bảo mật",
+                (_, true, false) => "Đã kết nối",
+                (_, false, true) => "Có bảo mật",
+                (_, false, false) => "Mở",
             };
-            let button = if n.connected { "Disconnect" } else { "Connect" };
+            let button = if n.connected { "Ngắt kết nối" } else { "Kết nối" };
             let glyph = WIFI_BARS[usize::from(n.bars.min(4))];
             row(glyph, &n.ssid, Some(sub.into()), n.connected, RowControl::Button(button), Some(CtlAction::WifiRow(i)))
         })
@@ -113,38 +118,46 @@ fn wifi_rows(st: &ControlsState, pending: Option<&str>) -> Vec<DetailRow> {
 }
 
 fn bt_rows(st: &ControlsState, pending: Option<&str>) -> Vec<DetailRow> {
-    st.bt_devices
+    let mut rows: Vec<DetailRow> = st
+        .bt_devices
         .iter()
         .enumerate()
         .map(|(i, d)| {
             let sub = if pending == Some(d.address.as_str()) {
-                "Working on it…"
+                "Đang xử lý…".to_string()
             } else if d.connected {
-                "Connected"
+                match d.battery {
+                    Some(pct) => format!("Đã kết nối · Pin {pct}%"),
+                    None => "Đã kết nối".to_string(),
+                }
             } else {
-                "Paired"
+                "Đã ghép nối".to_string()
             };
             let glyph = if d.audio { '\u{E7F6}' } else { '\u{E702}' };
             let (control, action) = if d.audio {
-                (RowControl::Button(if d.connected { "Disconnect" } else { "Connect" }), Some(CtlAction::BtRow(i)))
+                (RowControl::Button(if d.connected { "Ngắt kết nối" } else { "Kết nối" }), Some(CtlAction::BtRow(i)))
             } else {
                 (RowControl::None, None)
             };
-            row(glyph, &d.name, Some(sub.into()), d.connected, control, action)
+            row(glyph, &d.name, Some(sub), d.connected, control, action)
         })
-        .collect()
+        .collect();
+    for b in &st.extra_batteries {
+        rows.push(row(battery_glyph(b.percent, false), &b.name, Some(format!("Pin {}% (USB / HID)", b.percent)), true, RowControl::None, None));
+    }
+    rows
 }
 
 fn access_rows(st: &ControlsState) -> Vec<DetailRow> {
     let a = &st.access;
     [
-        (AccessItem::Magnifier, '\u{E71E}', "Magnifier", a.magnifier),
-        (AccessItem::ColorFilters, '\u{E790}', "Color filters", a.color_filters),
-        (AccessItem::Narrator, '\u{ED1E}', "Narrator", a.narrator),
-        (AccessItem::MonoAudio, '\u{E767}', "Mono audio", a.mono_audio),
-        (AccessItem::LiveCaptions, '\u{ED1E}', "Live captions", a.live_captions),
-        (AccessItem::StickyKeys, '\u{E765}', "Sticky keys", a.sticky_keys),
-        (AccessItem::VoiceAccess, '\u{E720}', "Voice access", a.voice_access),
+        (AccessItem::Magnifier, '\u{E71E}', "Kính lúp", a.magnifier),
+        (AccessItem::ColorFilters, '\u{E790}', "Bộ lọc màu", a.color_filters),
+        (AccessItem::Narrator, '\u{ED1E}', "Trình đọc màn hình", a.narrator),
+        (AccessItem::MonoAudio, '\u{E767}', "Âm thanh đơn kênh", a.mono_audio),
+        (AccessItem::LiveCaptions, '\u{ED1E}', "Phụ đề trực tiếp", a.live_captions),
+        (AccessItem::StickyKeys, '\u{E765}', "Phím dính", a.sticky_keys),
+        (AccessItem::VoiceAccess, '\u{E720}', "Điều khiển giọng nói", a.voice_access),
     ]
     .into_iter()
     .filter_map(|(item, glyph, title, on)| {
@@ -181,6 +194,7 @@ pub fn detail_rows(kind: DetailKind, st: &ControlsState, pending: Option<&str>) 
         DetailKind::Accessibility => access_rows(st),
         DetailKind::Project => project_rows(st),
         DetailKind::Cast => cast_rows(st),
+        DetailKind::Mixer => Vec::new(),
     }
 }
 
@@ -188,19 +202,21 @@ fn detail_title(kind: DetailKind) -> &'static str {
     match kind {
         DetailKind::Wifi => "Wi-Fi",
         DetailKind::Bluetooth => "Bluetooth",
-        DetailKind::Accessibility => "Accessibility",
-        DetailKind::Project => "Project",
-        DetailKind::Cast => "Cast",
+        DetailKind::Accessibility => "Trợ năng",
+        DetailKind::Project => "Chiếu màn hình",
+        DetailKind::Cast => "Phát màn hình",
+        DetailKind::Mixer => "Âm lượng ứng dụng",
     }
 }
 
 /// (link text, Windows page) for the page's footer.
 fn detail_link(kind: DetailKind) -> (&'static str, &'static str) {
     match kind {
-        DetailKind::Wifi => ("More Wi-Fi settings", "ms-settings:network-wifi"),
-        DetailKind::Bluetooth => ("More Bluetooth settings", "ms-settings:bluetooth"),
-        DetailKind::Accessibility => ("More accessibility settings", "ms-settings:easeofaccess"),
-        DetailKind::Project | DetailKind::Cast => ("More display settings", "ms-settings:display"),
+        DetailKind::Wifi => ("Thêm cài đặt Wi-Fi", "ms-settings:network-wifi"),
+        DetailKind::Bluetooth => ("Thêm cài đặt Bluetooth", "ms-settings:bluetooth"),
+        DetailKind::Accessibility => ("Thêm cài đặt trợ năng", "ms-settings:easeofaccess"),
+        DetailKind::Project | DetailKind::Cast => ("Thêm cài đặt hiển thị", "ms-settings:display"),
+        DetailKind::Mixer => ("Mở bộ trộn Windows", "ms-settings:apps-volume"),
     }
 }
 
@@ -208,16 +224,17 @@ fn detail_link(kind: DetailKind) -> (&'static str, &'static str) {
 fn detail_empty(kind: DetailKind, st: &ControlsState) -> &'static str {
     match kind {
         DetailKind::Bluetooth if !st.list_ready && st.list_slow => {
-            "Windows hasn't found your Bluetooth devices. If its own Bluetooth page keeps searching too, Windows can look for the problem."
+            "Windows chưa tìm thấy thiết bị Bluetooth. Nếu trang Bluetooth của Windows cũng đang dò mãi, Windows có thể tự kiểm tra lỗi."
         }
-        DetailKind::Wifi if !st.list_ready => "Looking… Windows may ask for your location first",
-        _ if !st.list_ready => "Looking…",
-        DetailKind::Wifi if st.wifi == Some(false) => "Wi-Fi is off",
-        DetailKind::Wifi => "No networks found",
-        DetailKind::Bluetooth if st.bluetooth == Some(false) => "Bluetooth is off",
-        DetailKind::Bluetooth => "No paired devices",
-        DetailKind::Cast => "No wireless displays found",
-        DetailKind::Accessibility | DetailKind::Project => "Not available",
+        DetailKind::Wifi if !st.list_ready => "Đang dò… Windows có thể hỏi quyền vị trí trước",
+        _ if !st.list_ready => "Đang dò…",
+        DetailKind::Wifi if st.wifi == Some(false) => "Wi-Fi đang tắt",
+        DetailKind::Wifi => "Không thấy mạng Wi-Fi nào",
+        DetailKind::Bluetooth if st.bluetooth == Some(false) => "Bluetooth đang tắt",
+        DetailKind::Bluetooth => "Chưa ghép nối thiết bị nào",
+        DetailKind::Cast => "Không thấy màn hình không dây",
+        DetailKind::Mixer => "Chưa có ứng dụng nào đang phát âm thanh",
+        DetailKind::Accessibility | DetailKind::Project => "Không khả dụng",
     }
 }
 
@@ -226,7 +243,7 @@ const TROUBLESHOOT: &str = "ms-settings:troubleshoot";
 
 /// A button under the empty page's text: (label, Windows page).
 fn detail_help(kind: DetailKind, st: &ControlsState) -> Option<(&'static str, &'static str)> {
-    (kind == DetailKind::Bluetooth && !st.list_ready && st.list_slow).then_some(("Troubleshoot", TROUBLESHOOT))
+    (kind == DetailKind::Bluetooth && !st.list_ready && st.list_slow).then_some(("Sửa lỗi", TROUBLESHOOT))
 }
 
 fn detail_kind_of(id: TileId) -> Option<DetailKind> {
@@ -294,6 +311,7 @@ const GLYPH_CHEVRON: char = '\u{E76C}';
 const GLYPH_BACK: char = '\u{E72B}';
 const GLYPH_CHECK: char = '\u{E73E}';
 const GLYPH_GEAR: char = '\u{E713}';
+const GLYPH_MIXER: char = '\u{E9E9}';
 const GLYPH_REFRESH: char = '\u{E72C}';
 const GLYPH_BATTERY_FULL: char = '\u{E83F}';
 const GLYPH_BATTERY_0: u32 = 0xE850;
@@ -317,6 +335,14 @@ pub fn merged(mut incoming: ControlsState, dragging: Option<(Slider, f32)>) -> C
     match dragging {
         Some((Slider::Volume, v)) => incoming.volume = incoming.volume.map(|(_, m)| (v, m)),
         Some((Slider::Brightness, v)) => incoming.brightness = incoming.brightness.map(|_| v),
+        Some((Slider::App(pid), v)) => {
+            if let Some(app) = incoming.app_volumes.iter_mut().find(|a| a.pid == pid) {
+                app.volume = v;
+                if v > 0.0 {
+                    app.muted = false;
+                }
+            }
+        }
         None => {}
     }
     incoming
@@ -330,27 +356,45 @@ fn switch(v: Option<bool>) -> TileState {
     }
 }
 
+/// What clicking the footer's active-network label opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NetworkClick {
+    WifiList,
+    Settings(&'static str),
+}
+
+fn network_click(kind: NetworkKind, has_wifi: bool) -> NetworkClick {
+    if kind == NetworkKind::Wifi && has_wifi {
+        NetworkClick::WifiList
+    } else if kind == NetworkKind::Ethernet {
+        NetworkClick::Settings("ms-settings:network-ethernet")
+    } else {
+        NetworkClick::Settings("ms-settings:network-status")
+    }
+}
+
 /// The tiles in Windows' order (Microphone last), as the state shows them.
 pub fn tiles(st: &ControlsState) -> Vec<TileSpec> {
     let t = |id, glyph, label: &str, state, kind| TileSpec { id, glyph, label: label.to_string(), state, kind };
     let wifi_label = st.wifi_name.as_deref().filter(|_| st.wifi == Some(true)).unwrap_or("Wi-Fi");
+    let bt_label = st.bt_label.as_deref().filter(|_| st.bluetooth == Some(true)).unwrap_or("Bluetooth");
     let mic = match st.mic_muted {
         Some(m) => switch(Some(!m)),
         None => TileState::Missing,
     };
     vec![
         t(TileId::Wifi, '\u{E701}', wifi_label, switch(st.wifi), TileKind::Split),
-        t(TileId::Bluetooth, '\u{E702}', "Bluetooth", switch(st.bluetooth), TileKind::Split),
-        t(TileId::Airplane, '\u{E709}', "Airplane mode", switch(st.airplane), TileKind::Switch),
-        t(TileId::Accessibility, '\u{E776}', "Accessibility", TileState::Off, TileKind::Open(true)),
-        t(TileId::EnergySaver, '\u{EC0A}', "Energy saver", switch(st.energy_saver), TileKind::Switch),
-        t(TileId::LiveCaptions, '\u{ED1E}', "Live captions", switch(Some(st.live_captions)), TileKind::Switch),
-        t(TileId::NightLight, '\u{E708}', "Night light", switch(st.night_light), TileKind::Switch),
-        t(TileId::Hotspot, '\u{E704}', "Mobile hotspot", switch(st.hotspot), TileKind::Switch),
-        t(TileId::Nearby, '\u{E72D}', "Nearby sharing", switch(st.nearby), TileKind::Switch),
-        t(TileId::Cast, '\u{EC15}', "Cast", TileState::Off, TileKind::Open(true)),
-        t(TileId::Project, '\u{EBC6}', "Project", TileState::Off, TileKind::Open(true)),
-        t(TileId::Mic, if st.mic_muted == Some(true) { '\u{EC54}' } else { '\u{E720}' }, "Microphone", mic, TileKind::Switch),
+        t(TileId::Bluetooth, '\u{E702}', bt_label, switch(st.bluetooth), TileKind::Split),
+        t(TileId::Airplane, '\u{E709}', "Máy bay", switch(st.airplane), TileKind::Switch),
+        t(TileId::Accessibility, '\u{E776}', "Trợ năng", TileState::Off, TileKind::Open(true)),
+        t(TileId::EnergySaver, '\u{EC0A}', "Tiết kiệm pin", switch(st.energy_saver), TileKind::Switch),
+        t(TileId::LiveCaptions, '\u{ED1E}', "Phụ đề", switch(Some(st.live_captions)), TileKind::Switch),
+        t(TileId::NightLight, '\u{E708}', "Ánh sáng đêm", switch(st.night_light), TileKind::Switch),
+        t(TileId::Hotspot, '\u{E704}', "Phát Wi-Fi", switch(st.hotspot), TileKind::Switch),
+        t(TileId::Nearby, '\u{E72D}', "Chia sẻ gần", switch(st.nearby), TileKind::Switch),
+        t(TileId::Cast, '\u{EC15}', "Phát hình", TileState::Off, TileKind::Open(true)),
+        t(TileId::Project, '\u{EBC6}', "Chiếu màn", TileState::Off, TileKind::Open(true)),
+        t(TileId::Mic, if st.mic_muted == Some(true) { '\u{EC54}' } else { '\u{E720}' }, "Micrô", mic, TileKind::Switch),
     ]
 }
 
@@ -474,6 +518,13 @@ impl ControlsPanel {
             },
             Slider::Brightness if st.brightness.is_none() => return false,
             Slider::Brightness => st.brightness = Some(f),
+            Slider::App(pid) => {
+                let Some(app) = st.app_volumes.iter_mut().find(|a| a.pid == pid) else { return false };
+                app.volume = f;
+                if f > 0.0 {
+                    app.muted = false;
+                }
+            }
         }
         self.dragging = (!done).then_some((s, f));
         let now = tick_ms();
@@ -481,6 +532,7 @@ impl ControlsPanel {
             self.act(match s {
                 Slider::Volume => ControlAction::Volume(f),
                 Slider::Brightness => ControlAction::Brightness(f),
+                Slider::App(pid) => ControlAction::AppVolume(pid, f),
             });
             self.last_send = if done { None } else { Some(now) };
         }
@@ -510,21 +562,28 @@ impl ControlsPanel {
         if has {
             hits.push(HitRegion { rect: btn, action: Action::Ctl(CtlAction::SpeakerMute), drag: false });
         }
-        heading(p, r, btn, "Volume", has.then(|| percent(level)).as_deref());
+        heading(p, r, btn, "Âm lượng", has.then(|| percent(level)).as_deref());
         let bar = RectF { x: r.x + 14.0, y: btn.y + btn.h + 6.0, w: r.w - 28.0, h: 16.0 };
         draw_slider(p, bar, level, has && !muted, Slider::Volume, has, hits);
-        let chip = RectF { x: r.x + 10.0, y: bar.y + bar.h + 6.0, w: r.w - 20.0, h: 24.0 };
+        let chip_w = if has { r.w - 52.0 } else { r.w - 20.0 };
+        let chip = RectF { x: r.x + 10.0, y: bar.y + bar.h + 6.0, w: chip_w, h: 24.0 };
         if chip.y + chip.h > r.y + r.h {
             return;
         }
-        let name = st.outputs.iter().find(|o| o.default).map_or("No output device", |o| o.name.as_str());
+        let name = st.outputs.iter().find(|o| o.default).map_or("Chưa có thiết bị phát", |o| o.name.as_str());
         p.round_rect(chip, 12.0, fade(theme.text, 0x10));
         p.icon(GLYPH_SPEAKERS, RectF { w: 26.0, ..chip }, 11.0, theme.subtext);
         let t = TextStyle { size: 11.5, color: theme.subtext, ..TextStyle::default() };
-        p.text(name, RectF { x: chip.x + 26.0, w: chip.w - 50.0, ..chip }, &t);
+        p.text(name, RectF { x: chip.x + 26.0, w: (chip.w - 46.0).max(0.0), ..chip }, &t);
         if st.outputs.len() > 1 {
-            p.icon(GLYPH_CHEVRON, RectF { x: chip.x + chip.w - 24.0, w: 20.0, ..chip }, 9.0, theme.subtext);
+            p.icon(GLYPH_CHEVRON, RectF { x: chip.x + chip.w - 22.0, w: 20.0, ..chip }, 9.0, theme.subtext);
             hits.push(HitRegion { rect: chip, action: Action::Ctl(CtlAction::ShowOutputs), drag: false });
+        }
+        if has {
+            let mix = RectF { x: chip.x + chip.w + 4.0, y: chip.y, w: 28.0, h: chip.h };
+            p.round_rect(mix, 12.0, fade(theme.text, 0x10));
+            p.icon(GLYPH_MIXER, mix, 12.0, theme.text);
+            hits.push(HitRegion { rect: mix, action: Action::Ctl(CtlAction::OpenMixer), drag: false });
         }
     }
 
@@ -536,13 +595,13 @@ impl ControlsPanel {
         let ico = RectF { x: r.x + 10.0, y: r.y + 10.0, w: 28.0, h: 28.0 };
         p.round_rect(ico, 14.0, fade(theme.text, 0x18));
         p.icon(GLYPH_SUN, ico, 13.0, if has { theme.text } else { theme.subtext });
-        heading(p, r, ico, "Brightness", has.then(|| percent(level)).as_deref());
+        heading(p, r, ico, "Độ sáng", has.then(|| percent(level)).as_deref());
         let bar = RectF { x: r.x + 14.0, y: ico.y + ico.h + 6.0, w: r.w - 28.0, h: 16.0 };
         if has {
             draw_slider(p, bar, level, true, Slider::Brightness, true, hits);
         } else {
             let t = TextStyle { size: 11.5, color: theme.subtext, ..TextStyle::default() };
-            p.text("Not adjustable on this screen", bar, &t);
+            p.text("Không chỉnh được trên màn này", bar, &t);
         }
     }
 
@@ -552,7 +611,7 @@ impl ControlsPanel {
         let head = RectF { x: r.x + 8.0, y: r.y + 6.0, w: r.w - 16.0, h: 26.0 };
         p.icon(GLYPH_BACK, RectF { w: 24.0, ..head }, 11.0, theme.text);
         let t = TextStyle { size: 12.5, weight: 700, color: theme.text, ..TextStyle::default() };
-        p.text("Sound output", RectF { x: head.x + 28.0, w: head.w - 28.0, ..head }, &t);
+        p.text("Đầu ra âm thanh", RectF { x: head.x + 28.0, w: head.w - 28.0, ..head }, &t);
         hits.push(HitRegion { rect: head, action: Action::Ctl(CtlAction::ShowOutputs), drag: false });
         let mut y = head.y + head.h + 4.0;
         for (i, o) in st.outputs.iter().enumerate() {
@@ -577,14 +636,22 @@ impl ControlsPanel {
         let theme = p.theme.clone();
         let mut x = r.x + 4.0;
         if let Some((pct, charging)) = st.battery {
-            p.icon(battery_glyph(pct, charging), RectF { x, w: 22.0, ..r }, 13.0, battery_color(charging, &theme));
+            p.icon(battery_glyph(pct, charging), RectF { x, w: 20.0, ..r }, 13.0, battery_color(charging, &theme));
             let t = TextStyle { size: 12.0, weight: 600, color: theme.text, mono: true, ..TextStyle::default() };
-            p.text(&format!("{pct}%"), RectF { x: x + 26.0, w: 44.0, ..r }, &t);
-            x += 74.0;
+            p.text(&format!("{pct}%"), RectF { x: x + 22.0, w: 38.0, ..r }, &t);
+            x += 62.0;
         }
+        let avail = r.x + r.w - 28.0 - x;
         if let Some(e) = &st.error {
             let t = TextStyle { size: 11.0, color: DANGER, ..TextStyle::default() };
-            p.text(e, RectF { x, w: r.x + r.w - x - 30.0, ..r }, &t);
+            p.text(e, RectF { x, w: avail.max(0.0), ..r }, &t);
+        } else if avail > 28.0 {
+            let net_rect = RectF { x, w: avail, ..r };
+            let color = if st.network.is_online() { theme.text } else { theme.subtext };
+            p.icon(st.network.glyph(), RectF { x, w: 18.0, ..r }, 12.0, color);
+            let t = TextStyle { size: 11.5, color, ..TextStyle::default() };
+            p.text(&st.network.short_label(), RectF { x: x + 20.0, w: avail - 22.0, ..r }, &t);
+            hits.push(HitRegion { rect: net_rect, action: Action::Ctl(CtlAction::Network), drag: false });
         }
         let gear = RectF { x: r.x + r.w - 26.0, w: 26.0, ..r };
         p.icon(GLYPH_GEAR, gear, 13.0, theme.subtext);
@@ -687,6 +754,28 @@ impl ControlsPanel {
         }
 
         let list = RectF { y: head.y + head.h + 8.0, h: foot.y - head.y - head.h - 14.0, ..area };
+        if kind == DetailKind::Mixer {
+            if st.app_volumes.is_empty() {
+                let et = TextStyle { size: 12.5, color: theme.subtext, align: Align::Center, ellipsis: false, ..TextStyle::default() };
+                return p.text(detail_empty(kind, st), list, &et);
+            }
+            let total = st.app_volumes.len() as f32 * (DETAIL_ROW_H + 4.0);
+            self.detail_scroll = self.detail_scroll.clamp(0.0, (total - list.h).max(0.0));
+            let first_hit = hits.len();
+            p.push_clip(list);
+            let mut y = list.y - self.detail_scroll;
+            for app in &st.app_volumes {
+                let rr = RectF { x: list.x, y, w: list.w, h: DETAIL_ROW_H };
+                if rr.y + rr.h >= list.y && rr.y <= list.y + list.h {
+                    draw_mixer_row(p, rr, app, hits);
+                }
+                y += DETAIL_ROW_H + 4.0;
+            }
+            p.pop_clip();
+            let tail: Vec<HitRegion> = hits.split_off(first_hit);
+            hits.extend(tail.into_iter().filter(|h| h.rect.y + h.rect.h > list.y && h.rect.y < list.y + list.h));
+            return;
+        }
         let rows = detail_rows(kind, st, self.pending.as_deref());
         if rows.is_empty() {
             let et = TextStyle { size: 12.5, color: theme.subtext, align: Align::Center, ellipsis: false, ..TextStyle::default() };
@@ -756,6 +845,27 @@ fn draw_switch(p: &mut Painter, r: RectF, on: bool) {
     }
 }
 
+fn draw_mixer_row(p: &mut Painter, r: RectF, app: &super::audio::AppVolume, hits: &mut Vec<HitRegion>) {
+    let theme = p.theme.clone();
+    p.glass_card(r, 10.0);
+    let btn = RectF { x: r.x + 8.0, y: r.y + (r.h - 28.0) / 2.0, w: 28.0, h: 28.0 };
+    let (bg, fg) = if app.muted { (fade(DANGER, 0x38), DANGER) } else { (fade(theme.text, 0x16), theme.text) };
+    p.round_rect(btn, 14.0, bg);
+    p.icon(volume_glyph(app.volume, app.muted), btn, 13.0, fg);
+    hits.push(HitRegion { rect: btn, action: Action::Ctl(CtlAction::AppMute(app.pid)), drag: false });
+
+    let name_x = btn.x + btn.w + 10.0;
+    let bar_w = 140.0;
+    let pct_w = 42.0;
+    let name_w = (r.w - (name_x - r.x) - bar_w - pct_w - 22.0).max(40.0);
+    p.text(&app.name, RectF { x: name_x, y: r.y, w: name_w, h: r.h }, &TextStyle { size: 12.5, weight: 600, color: theme.text, ..TextStyle::default() });
+
+    let bar = RectF { x: r.x + r.w - pct_w - bar_w - 16.0, y: r.y + (r.h - 14.0) / 2.0, w: bar_w, h: 14.0 };
+    draw_slider(p, bar, app.volume, !app.muted, Slider::App(app.pid), true, hits);
+    let pct = if app.muted { "Tắt".into() } else { percent(app.volume) };
+    p.text(&pct, RectF { x: r.x + r.w - pct_w - 10.0, y: r.y, w: pct_w, h: r.h }, &TextStyle { size: 11.5, color: theme.subtext, align: Align::Right, mono: true, ..TextStyle::default() });
+}
+
 fn draw_row(p: &mut Painter, r: RectF, row: &DetailRow, hits: &mut Vec<HitRegion>) {
     let theme = p.theme.clone();
     let bg = if row.selected { fade(theme.text, 0x18) } else { fade(theme.text, 0x0C) };
@@ -767,7 +877,7 @@ fn draw_row(p: &mut Painter, r: RectF, row: &DetailRow, hits: &mut Vec<HitRegion
     let right_w = match row.control {
         RowControl::None => 0.0,
         RowControl::Switch(_) => 52.0,
-        RowControl::Button(_) => 96.0,
+        RowControl::Button(_) => 104.0,
     };
     let text_x = r.x + 44.0;
     let text_w = r.w - 44.0 - right_w - 8.0;
@@ -792,7 +902,7 @@ fn draw_row(p: &mut Painter, r: RectF, row: &DetailRow, hits: &mut Vec<HitRegion
             r
         }
         RowControl::Button(label) => {
-            let b = RectF { x: r.x + r.w - 96.0, y: r.y + r.h / 2.0 - 13.0, w: 88.0, h: 26.0 };
+            let b = RectF { x: r.x + r.w - 104.0, y: r.y + r.h / 2.0 - 13.0, w: 96.0, h: 26.0 };
             p.round_rect(b, 8.0, fade(theme.text, 0x1C));
             let bt = TextStyle { size: 11.5, weight: 600, color: theme.text, align: Align::Center, ..TextStyle::default() };
             p.text(label, b, &bt);
@@ -803,8 +913,7 @@ fn draw_row(p: &mut Painter, r: RectF, row: &DetailRow, hits: &mut Vec<HitRegion
 }
 
 fn card(p: &mut Painter, r: RectF) {
-    let c = p.theme.text;
-    p.round_rect(r, CARD_RADIUS, fade(c, 0x12));
+    p.glass_card(r, CARD_RADIUS);
 }
 
 /// "Volume ............ 40%" beside a card's round icon.
@@ -840,6 +949,14 @@ fn draw_tile(p: &mut Painter, cell: RectF, t: &TileSpec, hits: &mut Vec<HitRegio
         TileState::Missing => (fade(theme.text, 0x08), fade(theme.subtext, 0x70)),
     };
     p.round_rect(btn, TILE_RADIUS, bg);
+    if t.state == TileState::Off {
+        let border = if crate::ui::painter::is_light_theme(&theme) {
+            Rgba(0x00, 0x00, 0x00, 0x14)
+        } else {
+            Rgba(0xFF, 0xFF, 0xFF, 0x1A)
+        };
+        p.stroke_round_rect(btn.inset(0.5), (TILE_RADIUS - 0.5).max(0.0), 1.0, border);
+    }
     let live = t.state != TileState::Missing;
     match t.kind {
         TileKind::Split => {
@@ -890,6 +1007,10 @@ impl Panel for ControlsPanel {
         }
     }
 
+    fn open_bluetooth(&mut self) -> bool {
+        self.open_detail(DetailKind::Bluetooth)
+    }
+
     fn on_close(&mut self, _ctx: &mut Ctx) {
         // Dropping the service ends its thread.
         self.service = None;
@@ -903,7 +1024,7 @@ impl Panel for ControlsPanel {
     fn draw(&mut self, p: &mut Painter, area: RectF, hits: &mut Vec<HitRegion>) {
         let Some(st) = self.state.clone() else {
             let t = TextStyle { size: 12.5, color: p.theme.subtext, align: Align::Center, ..TextStyle::default() };
-            return p.text("Loading controls…", area, &t);
+            return p.text("Đang tải điều khiển…", area, &t);
         };
         if let Some(kind) = self.detail {
             return self.draw_detail(p, area, kind, &st, hits);
@@ -929,6 +1050,15 @@ impl Panel for ControlsPanel {
             CtlAction::Slide(s, f, done) => self.slide(*s, *f, *done),
             CtlAction::ShowOutputs => {
                 self.outputs_open = !self.outputs_open;
+                true
+            }
+            CtlAction::OpenMixer => self.open_detail(DetailKind::Mixer),
+            CtlAction::AppMute(pid) => {
+                let Some(st) = &mut self.state else { return false };
+                let Some(app) = st.app_volumes.iter_mut().find(|a| a.pid == *pid) else { return false };
+                app.muted = !app.muted;
+                let a = ControlAction::AppMute(*pid, app.muted);
+                self.act(a);
                 true
             }
             CtlAction::PickOutput(i) => self.pick_output(*i),
@@ -976,6 +1106,17 @@ impl Panel for ControlsPanel {
             CtlAction::Page(i) => {
                 self.page = *i;
                 true
+            }
+            CtlAction::Network => {
+                let kind = self.state.as_ref().map(|s| s.network.kind).unwrap_or(NetworkKind::Offline);
+                let has_wifi = self.state.as_ref().is_some_and(|s| s.wifi.is_some());
+                match network_click(kind, has_wifi) {
+                    NetworkClick::WifiList => self.open_detail(DetailKind::Wifi),
+                    NetworkClick::Settings(page) => {
+                        self.act(ControlAction::Open(page));
+                        false
+                    }
+                }
             }
             CtlAction::Settings => {
                 self.act(ControlAction::Open("ms-settings:"));
@@ -1025,6 +1166,17 @@ impl Panel for ControlsPanel {
                 }
                 true
             }
+            AppEvent::NetworkChanged(net) => {
+                let Some(st) = &mut self.state else { return false };
+                if st.network == *net {
+                    return false;
+                }
+                st.network = net.clone();
+                if net.kind == NetworkKind::Wifi {
+                    st.wifi_name = net.name.clone();
+                }
+                true
+            }
             _ => false,
         }
     }
@@ -1037,11 +1189,11 @@ mod tests {
     #[test]
     fn a_bluetooth_list_windows_never_gives_offers_its_troubleshooter() {
         let asked = ControlsState { list_ready: false, ..state() };
-        assert_eq!(detail_empty(DetailKind::Bluetooth, &asked), "Looking…");
+        assert_eq!(detail_empty(DetailKind::Bluetooth, &asked), "Đang dò…");
         assert_eq!(detail_help(DetailKind::Bluetooth, &asked), None);
         let slow = ControlsState { list_slow: true, ..asked.clone() };
-        assert!(detail_empty(DetailKind::Bluetooth, &slow).starts_with("Windows hasn't found"));
-        assert_eq!(detail_help(DetailKind::Bluetooth, &slow), Some(("Troubleshoot", "ms-settings:troubleshoot")));
+        assert!(detail_empty(DetailKind::Bluetooth, &slow).starts_with("Windows chưa tìm thấy"));
+        assert_eq!(detail_help(DetailKind::Bluetooth, &slow), Some(("Sửa lỗi", "ms-settings:troubleshoot")));
         // Wi-Fi waits for the location question instead.
         assert_eq!(detail_help(DetailKind::Wifi, &slow), None);
         // A late list replaces it.
@@ -1050,12 +1202,14 @@ mod tests {
     }
 
     fn state() -> ControlsState {
+        use super::super::network::NetworkStatus;
         ControlsState {
             volume: Some((0.2, false)),
             mic_muted: Some(false),
             brightness: Some(0.5),
             wifi: Some(true),
             wifi_name: Some("Home".into()),
+            network: NetworkStatus { kind: NetworkKind::Wifi, name: Some("Home".into()), bars: Some(4) },
             bluetooth: Some(false),
             ..ControlsState::default()
         }
@@ -1140,11 +1294,11 @@ mod tests {
             ..state()
         };
         let rows = detail_rows(DetailKind::Wifi, &st, Some("Cafe"));
-        assert_eq!(rows[0].control, RowControl::Button("Disconnect"));
-        assert_eq!(rows[0].sub.as_deref(), Some("Connected, secured"));
+        assert_eq!(rows[0].control, RowControl::Button("Ngắt kết nối"));
+        assert_eq!(rows[0].sub.as_deref(), Some("Đã kết nối, có bảo mật"));
         assert!(rows[0].selected);
-        assert_eq!(rows[1].control, RowControl::Button("Connect"));
-        assert_eq!(rows[1].sub.as_deref(), Some("Working on it…"));
+        assert_eq!(rows[1].control, RowControl::Button("Kết nối"));
+        assert_eq!(rows[1].sub.as_deref(), Some("Đang xử lý…"));
         assert_eq!(rows[1].action, Some(CtlAction::WifiRow(1)));
     }
 
@@ -1153,7 +1307,7 @@ mod tests {
         let st = ControlsState { project: Some(ProjectMode::Extend), ..state() };
         let rows = detail_rows(DetailKind::Project, &st, None);
         assert_eq!(rows.len(), 4);
-        assert_eq!(rows.iter().filter(|r| r.selected).map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Extend"]);
+        assert_eq!(rows.iter().filter(|r| r.selected).map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Mở rộng"]);
     }
 
     #[test]
@@ -1163,7 +1317,7 @@ mod tests {
         st.access.sticky_keys = Some(false);
         let rows = detail_rows(DetailKind::Accessibility, &st, None);
         let got: Vec<(&str, RowControl)> = rows.iter().map(|r| (r.title.as_str(), r.control.clone())).collect();
-        assert_eq!(got, [("Magnifier", RowControl::Switch(true)), ("Sticky keys", RowControl::Switch(false))]);
+        assert_eq!(got, [("Kính lúp", RowControl::Switch(true)), ("Phím dính", RowControl::Switch(false))]);
     }
 
     #[test]
@@ -1235,5 +1389,60 @@ mod tests {
         let order = present_first(tiles(c.state.as_ref().unwrap()));
         let ids: Vec<TileId> = order.iter().take(5).map(|t| t.id).collect();
         assert_eq!(ids, [TileId::Accessibility, TileId::LiveCaptions, TileId::Cast, TileId::Project, TileId::Wifi]);
+    }
+
+    #[test]
+    fn footer_shows_active_network_and_opens_wifi_list_only_when_on_wifi() {
+        use super::super::network::NetworkStatus;
+        let mut c = ControlsPanel::new();
+        c.state = Some(ControlsState {
+            network: NetworkStatus { kind: NetworkKind::Ethernet, name: Some("Network".into()), bars: None },
+            ..ControlsState::default()
+        });
+        let mut hits = Vec::new();
+        crate::ui::painter::shot::take("controls-lan", 528, 202, |p| c.draw(p, RectF { x: 0.0, y: 0.0, w: 528.0, h: 202.0 }, &mut hits));
+        assert!(hits.iter().any(|h| matches!(h.action, Action::Ctl(CtlAction::Network))));
+
+        // Clicking network while on Wi-Fi opens the in-island Wi-Fi list; LAN/Offline open Windows Settings.
+        assert_eq!(network_click(NetworkKind::Wifi, true), NetworkClick::WifiList);
+        assert_eq!(network_click(NetworkKind::Wifi, false), NetworkClick::Settings("ms-settings:network-status"));
+        assert_eq!(network_click(NetworkKind::Ethernet, true), NetworkClick::Settings("ms-settings:network-ethernet"));
+        assert_eq!(network_click(NetworkKind::Offline, false), NetworkClick::Settings("ms-settings:network-status"));
+    }
+
+    #[test]
+    fn bluetooth_rows_and_tile_show_device_battery_when_known() {
+        use super::super::bluetooth::BtDevice;
+        use super::super::system::ExtraBattery;
+        let st = ControlsState {
+            bluetooth: Some(true),
+            bt_label: Some("40% · HAVIT TW970".into()),
+            bt_devices: vec![
+                BtDevice { address: "a1:b2:c3:d4:e5:f6".into(), name: "HAVIT TW970".into(), connected: true, audio: true, battery: Some(40) },
+                BtDevice { address: "11:22:33:44:55:66".into(), name: "Speaker".into(), connected: false, audio: true, battery: None },
+            ],
+            extra_batteries: vec![ExtraBattery { name: "HID Mouse".into(), percent: 85 }],
+            ..ControlsState::default()
+        };
+        let bt_tile = tiles(&st).into_iter().find(|t| t.id == TileId::Bluetooth).unwrap();
+        assert_eq!(bt_tile.label, "40% · HAVIT TW970");
+        let rows = bt_rows(&st, None);
+        assert_eq!(rows[0].sub.as_deref(), Some("Đã kết nối · Pin 40%"));
+        assert_eq!(rows[1].sub.as_deref(), Some("Đã ghép nối"));
+        assert_eq!(rows[2].title, "HID Mouse");
+        assert_eq!(rows[2].sub.as_deref(), Some("Pin 85% (USB / HID)"));
+    }
+
+    #[test]
+    fn mixer_merge_keeps_dragged_app_volume() {
+        use super::super::audio::AppVolume;
+        let st = ControlsState {
+            app_volumes: vec![AppVolume { pid: 42, name: "Chrome".into(), volume: 0.3, muted: true }],
+            ..state()
+        };
+        let got = merged(st, Some((Slider::App(42), 0.75)));
+        assert_eq!(got.app_volumes[0].volume, 0.75);
+        assert!(!got.app_volumes[0].muted);
+        assert_eq!(detail_title(DetailKind::Mixer), "Âm lượng ứng dụng");
     }
 }

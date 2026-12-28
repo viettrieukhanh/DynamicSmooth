@@ -336,6 +336,7 @@ fn snapshot(st: &mut State, i: usize) -> Option<MediaSnapshot> {
         st.art = choose_art(read, st.art.take(), st.art_before.as_ref(), settled);
         if settled {
             st.art_tries += 1;
+            st.art_before = None;
         }
     }
     Some(MediaSnapshot {

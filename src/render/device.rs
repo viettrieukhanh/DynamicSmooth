@@ -1,14 +1,23 @@
 //! Graphics devices: D3D11 on the low-power (integrated) GPU, Direct2D,
 //! DirectWrite, and the Windows compositor with its D2D interop device.
 
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
-use windows::UI::Composition::{CompositionDrawingSurface, CompositionGraphicsDevice, Compositor};
-use windows::Win32::Graphics::Direct2D::{D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1CreateFactory, ID2D1Device, ID2D1Factory1};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
+use windows::UI::Composition::{
+    CompositionBrush, CompositionDrawingSurface, CompositionGraphicsDevice, CompositionNineGridBrush, CompositionStretch, Compositor,
+};
+use windows::Win32::Foundation::POINT;
+use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES1, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1CreateFactory, ID2D1Device,
+    ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
+};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device};
 use windows::Win32::Graphics::DirectWrite::{DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6};
-use windows::Win32::System::WinRT::Composition::ICompositorInterop;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter1, IDXGIDevice, IDXGIDevice3, IDXGIFactory6};
+use windows::Win32::System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositorInterop};
 use windows::core::{Interface, Result};
 
 #[derive(Clone)]
@@ -23,17 +32,15 @@ pub struct RenderDevice {
 
 impl RenderDevice {
     /// Needs a DispatcherQueue on the current thread (created in `main`).
+    /// Prefers WARP for D2D surface painting so GPU drivers aren't loaded into
+    /// this process (~30 MB RAM savings), while DWM runs blur/springs on GPU.
     pub fn new() -> Result<Self> {
         unsafe {
-            // Integrated GPU first, so the NVIDIA GPU can stay asleep.
-            let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            let adapter: IDXGIAdapter1 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_MINIMUM_POWER)?;
-
             let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0];
             let mut d3d = None;
-            D3D11CreateDevice(
-                &adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
+            let warp = D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
                 Default::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 Some(&levels),
@@ -41,7 +48,23 @@ impl RenderDevice {
                 Some(&mut d3d),
                 None,
                 None,
-            )?;
+            );
+            if warp.is_err() || d3d.is_none() {
+                d3d = None;
+                let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+                let adapter: IDXGIAdapter1 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_MINIMUM_POWER)?;
+                D3D11CreateDevice(
+                    &adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    Default::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut d3d),
+                    None,
+                    None,
+                )?;
+            }
             let d3d: ID3D11Device = d3d.ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?;
 
             let d2d_factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -57,6 +80,58 @@ impl RenderDevice {
         }
     }
 
+    /// Builds a 2-tier (soft ambient + tight contact) nine-grid drop shadow brush.
+    pub fn shadow_brush(&self, scale: f32, dark: bool) -> Result<(CompositionNineGridBrush, f32)> {
+        let reach = (24.0 * scale).round();
+        let corner = (16.0 * scale).round();
+        let inset = reach + corner;
+        let n = (inset * 2.0) as u32 + 2;
+        let strength = if dark { 0.46_f32 } else { 0.24_f32 };
+
+        let half = n as f32 / 2.0;
+        let edge = half - reach;
+        let mut px = Vec::with_capacity((n * n * 4) as usize);
+        for y in 0..n {
+            for x in 0..n {
+                let (cx, cy) = ((x as f32 + 0.5 - half).abs(), (y as f32 + 0.5 - half).abs());
+                let (qx, qy) = (cx - edge + corner, cy - edge + corner);
+                let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner;
+                let soft = (1.0 - (d / reach + 0.12).clamp(0.0, 1.0)).powi(3) * 0.62;
+                let tight = (1.0 - (d / (reach * 0.22)).clamp(0.0, 1.0)).powi(2) * 0.30;
+                let a = ((soft + tight) * strength).clamp(0.0, 1.0);
+                px.extend_from_slice(&[0, 0, 0, (a * 255.0).round() as u8]);
+            }
+        }
+
+        let surface = self.create_surface(n as f32, n as f32)?;
+        unsafe {
+            let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+            let mut offset = POINT::default();
+            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut offset)?;
+            ctx.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
+            ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            let how = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                ..Default::default()
+            };
+            let bmp = ctx.CreateBitmap(D2D_SIZE_U { width: n, height: n }, Some(px.as_ptr().cast()), n * 4, &how)?;
+            let dst = D2D_RECT_F { left: 0.0, top: 0.0, right: n as f32, bottom: n as f32 };
+            ID2D1RenderTarget::DrawBitmap(&ctx, &bmp, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&dst));
+            interop.EndDraw()?;
+        }
+
+        let brush = self.compositor.CreateSurfaceBrushWithSurface(&surface)?;
+        brush.SetStretch(CompositionStretch::Fill)?;
+        let nine = self.compositor.CreateNineGridBrush()?;
+        nine.SetInsets(inset)?;
+        let base: CompositionBrush = brush.cast()?;
+        nine.SetSource(&base)?;
+        Ok((nine, reach))
+    }
+
     /// A premultiplied BGRA surface for D2D drawing, in physical pixels.
     pub fn create_surface(&self, w: f32, h: f32) -> Result<CompositionDrawingSurface> {
         self.graphics.CreateDrawingSurface(
@@ -64,5 +139,13 @@ impl RenderDevice {
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
             DirectXAlphaMode::Premultiplied,
         )
+    }
+
+    /// Asks the graphics driver to release temporary staging/cache memory
+    /// when the island collapses.
+    pub fn trim(&self) {
+        if let Ok(dxgi) = self.d3d.cast::<IDXGIDevice3>() {
+            unsafe { dxgi.Trim() };
+        }
     }
 }

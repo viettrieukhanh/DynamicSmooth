@@ -20,7 +20,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, KillTimer, SetTimer, WM_TIMER, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
+    CS_HREDRAW, CS_VREDRAW, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
     GetSystemMetrics, GetWindowLongPtrW, HICON, IDC_ARROW, IMAGE_ICON, IsIconic, LR_DEFAULTCOLOR, LoadCursorW, LoadIconW, LoadImageW, MINMAXINFO,
     SM_CXSMICON, SM_CYSMICON, RegisterClassExW, SW_RESTORE, SW_SHOWNORMAL,
     SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ACTIVATE,
@@ -29,15 +29,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, Result, w};
 
-use super::calendars::{self, CalHit, PROVIDERS};
 use super::edit::{toml_array, toml_string};
-use crate::calendar::feeds::{self, Check};
 use super::model::{Control, Page, Row, pages, slider_toml, slider_value, toggle_panel};
 use crate::config::{self, Config, Rgba, Theme};
 use crate::layout::RectF;
 use crate::log;
 use crate::render::device::RenderDevice;
-use crate::update::Status;
 use crate::ui::painter::{Align, Painter, TextCache, TextStyle, draw_on};
 
 const CLASS: PCWSTR = w!("PixelPerchSettings");
@@ -73,14 +70,7 @@ enum Hit {
     OpenData,
     OpenConfig,
     Project,
-    CheckUpdate,
-    InstallUpdate,
-    Cal(CalHit),
 }
-
-/// Looks again while a calendar link is being checked.
-const TIMER_CHECK: usize = 1;
-const CHECK_MS: u32 = 250;
 
 struct Win {
     hwnd: HWND,
@@ -96,8 +86,6 @@ struct Win {
     scroll: f32,
     /// Slider being dragged: (row index, track, value shown).
     drag: Option<(usize, RectF, f32)>,
-    /// Whose steps "Your calendars" shows.
-    provider: usize,
     scale: f32,
     size: (f32, f32),
 }
@@ -117,13 +105,6 @@ pub fn open(dev: &RenderDevice) {
     }
     if let Err(e) = create(dev) {
         log::debug(&format!("settings window failed: {e}"));
-    }
-}
-
-/// Something it shows has changed elsewhere.
-pub fn refresh() {
-    if let Some(w) = state(HWND(OPEN.get() as *mut _)) {
-        w.redraw();
     }
 }
 
@@ -156,7 +137,7 @@ fn create(dev: &RenderDevice) -> Result<()> {
         let hwnd = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP,
             CLASS,
-            w!("PixelPerch Settings"),
+            w!("Cài đặt PixelPerch"),
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -257,7 +238,6 @@ impl Win {
             hits: Vec::new(),
             scroll: 0.0,
             drag: None,
-            provider: 0,
             scale,
             size: (0.0, 0.0),
         })
@@ -286,14 +266,6 @@ impl Win {
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 self.scroll -= delta / 120.0 * WHEEL_STEP;
-                self.redraw();
-            }
-            WM_TIMER if wparam.0 == TIMER_CHECK => {
-                if feeds::check() != Check::Checking {
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), TIMER_CHECK);
-                    }
-                }
                 self.redraw();
             }
             WM_CLOSE => unsafe {
@@ -368,7 +340,7 @@ impl Win {
         let title = TextStyle { size: 17.0, weight: 700, color: WHITE, ..TextStyle::default() };
         p.text("PixelPerch", RectF { x: 66.0, y: 24.0, w: 150.0, h: 24.0 }, &title);
         let sub = TextStyle { size: 11.5, color: faint(0x88), ..TextStyle::default() };
-        p.text("Settings", RectF { x: 66.0, y: 45.0, w: 150.0, h: 16.0 }, &sub);
+        p.text("Cài đặt", RectF { x: 66.0, y: 45.0, w: 150.0, h: 16.0 }, &sub);
         for (i, page) in self.pages.iter().enumerate() {
             let r = RectF { x: 12.0, y: 84.0 + i as f32 * 40.0, w: SIDEBAR_W - 24.0, h: 36.0 };
             let on = i == self.page;
@@ -390,7 +362,7 @@ impl Win {
     /// Keeps the page's scroll within its content.
     fn clamp_scroll(&mut self) {
         let page = &self.pages[self.page];
-        let preview = if page.title == "Appearance" { 130.0 } else { 0.0 };
+        let preview = if page.title == "Giao diện" { 130.0 } else { 0.0 };
         let total: f32 = page.rows.iter().map(|r| self.row_height(r) + ROW_GAP).sum::<f32>() + preview;
         let view_h = self.size.1 - TOP;
         self.scroll = self.scroll.clamp(0.0, (total - view_h + 20.0).max(0.0));
@@ -403,7 +375,7 @@ impl Win {
         let view = RectF { x: area.x, y: TOP, w: area.w, h: area.h - TOP };
         let x = area.x + PAD;
         let w = area.w - 2.0 * PAD;
-        let preview = page.title == "Appearance";
+        let preview = page.title == "Giao diện";
         p.push_clip(view);
         let mut y = TOP - self.scroll;
         if preview {
@@ -435,7 +407,7 @@ impl Win {
         let open = RectF { w: isl.expanded_w * k, h: isl.expanded_h * k, x: r.x + r.w * 0.72 - isl.expanded_w * k / 2.0, y: r.y + 12.0 };
         p.round_rect(open, isl.radius_expanded * k, fill);
         let st = TextStyle { size: 11.0, align: Align::Center, ..TextStyle::default() };
-        p.text("Music · Tasks · Clipboard", RectF { y: open.y + 8.0, h: 16.0, ..open }, &TextStyle { color: theme.text, ..st });
+        p.text("Nhạc · Tác vụ · Nhớ tạm", RectF { y: open.y + 8.0, h: 16.0, ..open }, &TextStyle { color: theme.text, ..st });
         p.progress(RectF { x: open.x + 16.0, y: open.y + open.h - 22.0, w: open.w - 32.0, h: 4.0 }, 0.4, theme.accent);
     }
 
@@ -493,12 +465,7 @@ impl Win {
             Control::Themes => self.draw_themes(p, r, hits),
             Control::Muted => self.draw_muted(p, r, hits),
             Control::DataFolder => draw_data(p, r, hits),
-            Control::Updates => draw_updates(p, r, &crate::update::status(), hits),
-            Control::Calendars => {
-                let mut cal = Vec::new();
-                calendars::draw(p, r, self.provider, &mut cal, &mut button);
-                hits.extend(cal.into_iter().map(|(r, h)| (r, Hit::Cal(h))));
-            }
+            Control::About => draw_about(p, r, hits),
         }
     }
 
@@ -516,7 +483,7 @@ impl Win {
             p.round_rect(RectF { x: card.x + 14.0, y: card.y + 14.0, w: 44.0, h: 10.0 }, 5.0, Rgba(t.text.0, t.text.1, t.text.2, 0xE0));
             p.circle(card.x + card.w - 18.0, card.y + 19.0, 5.0, t.accent);
             let st = TextStyle { size: 12.0, weight: 600, color: t.text, ..TextStyle::default() };
-            p.text(&capitalise(name), RectF { x: card.x + 14.0, y: card.y + 34.0, w: card.w - 20.0, h: 18.0 }, &st);
+            p.text(&theme_label(name), RectF { x: card.x + 14.0, y: card.y + 34.0, w: card.w - 20.0, h: 18.0 }, &st);
             hits.push((card, Hit::Theme(name.to_string())));
         }
     }
@@ -526,7 +493,7 @@ impl Win {
         let y = r.y + 58.0;
         if muted.is_empty() {
             let st = TextStyle { size: 12.0, color: faint(0x80), ..TextStyle::default() };
-            p.text("None. Use the bell-off button on a notification to mute its app.", RectF { x: r.x + 18.0, y, w: r.w - 36.0, h: 20.0 }, &st);
+            p.text("Chưa có. Bấm nút tắt chuông trên thông báo để tắt tiếng ứng dụng đó.", RectF { x: r.x + 18.0, y, w: r.w - 36.0, h: 20.0 }, &st);
             return;
         }
         let mut x = r.x + 18.0;
@@ -568,9 +535,7 @@ impl Win {
             }
             Hit::OpenData => shell_open(&config::data_dir().to_string_lossy()),
             Hit::OpenConfig => shell_open(&config::config_path().to_string_lossy()),
-            Hit::Project => shell_open(crate::update::PAGE),
-            Hit::CheckUpdate => crate::update::check_now(),
-            Hit::InstallUpdate => crate::update::ask_install(),
+            Hit::Project => shell_open("https://github.com/Rover1218/PixelPerch"),
             Hit::Slider(i, track) => {
                 unsafe {
                     SetCapture(self.hwnd);
@@ -579,25 +544,8 @@ impl Win {
                 self.on_drag(x);
                 return;
             }
-            Hit::Cal(h) => self.on_calendar(h),
         }
         self.redraw();
-    }
-
-    fn on_calendar(&mut self, h: CalHit) {
-        match h {
-            CalHit::Provider(i) => self.provider = i,
-            CalHit::Open(i) => shell_open(PROVIDERS[i.min(PROVIDERS.len() - 1)].page),
-            CalHit::Paste => {
-                // Only on a press: the clipboard is read once and not kept.
-                let text = crate::clipboard::watch::read_text(self.hwnd).unwrap_or_default();
-                feeds::add(&text);
-                unsafe {
-                    SetTimer(Some(self.hwnd), TIMER_CHECK, CHECK_MS, None);
-                }
-            }
-            CalHit::Remove(i) => feeds::remove(i),
-        }
     }
 
     fn slider_of(&self, i: usize) -> Option<(&'static str, &'static str, f32, f32, f32)> {
@@ -657,8 +605,7 @@ fn row_height(r: &Row, w: f32, themes: usize) -> f32 {
         Control::Themes => 62.0 + themes.div_ceil(themes_in_row(w)) as f32 * CARD_STEP,
         Control::Muted => 98.0,
         Control::DataFolder => 150.0,
-        Control::Updates => 112.0,
-        Control::Calendars => calendars::height(feeds::feeds().len()),
+        Control::About => 112.0,
         _ if r.desc.is_empty() => TOP_ROW_H,
         _ => 64.0,
     }
@@ -695,10 +642,10 @@ fn draw_data(p: &mut Painter, r: RectF, hits: &mut Vec<(RectF, Hit)>) {
     let mono = TextStyle { size: 12.0, color: faint(0xD8), mono: true, ..TextStyle::default() };
     let dir = config::data_dir();
     p.text(&dir.to_string_lossy(), RectF { x: r.x + 18.0, y: r.y + 58.0, w: r.w - 36.0, h: 18.0 }, &mono);
-    draw_buttons(p, r.x + 18.0, r.y + 86.0, [("Open data folder", Hit::OpenData), ("Open config file", Hit::OpenConfig)], hits);
-    let ident = if crate::notifications::listener::has_package_identity() { "set up" } else { "not set up yet: see the Notifications tab" };
+    draw_buttons(p, r.x + 18.0, r.y + 86.0, [("Mở thư mục dữ liệu", Hit::OpenData), ("Mở tệp cấu hình", Hit::OpenConfig)], hits);
+    let ident = if crate::notifications::listener::has_package_identity() { "đã thiết lập" } else { "chưa thiết lập: xem thẻ Thông báo" };
     let st = TextStyle { size: 11.5, color: faint(0x88), ..TextStyle::default() };
-    p.text(&format!("Notifications: {ident}"), RectF { x: r.x + 18.0, y: r.y + 124.0, w: r.w - 36.0, h: 18.0 }, &st);
+    p.text(&format!("Thông báo: {ident}"), RectF { x: r.x + 18.0, y: r.y + 124.0, w: r.w - 36.0, h: 18.0 }, &st);
 }
 
 fn draw_buttons<const N: usize>(p: &mut Painter, mut x: f32, y: f32, all: [(&str, Hit); N], hits: &mut Vec<(RectF, Hit)>) {
@@ -711,32 +658,34 @@ fn draw_buttons<const N: usize>(p: &mut Painter, mut x: f32, y: f32, all: [(&str
 
 /// A pill button at (`x`, `y`); returns where it is.
 fn button(p: &mut Painter, x: f32, y: f32, label: &str) -> RectF {
-    let b = RectF { x, y, w: 26.0 + label.len() as f32 * 6.9, h: 30.0 };
+    let b = RectF { x, y, w: 26.0 + label.chars().count() as f32 * 6.9, h: 30.0 };
     p.round_rect(b, 15.0, faint(0x1C));
     let st = TextStyle { size: 12.0, weight: 600, color: WHITE, align: Align::Center, ..TextStyle::default() };
     p.text(label, b, &st);
     b
 }
 
-/// Where things stand, and what the button is for.
-fn update_words(s: &Status) -> (String, &'static str, Hit) {
-    let check = |words: &str| (words.to_string(), "Check for updates", Hit::CheckUpdate);
-    match s {
-        Status::Unknown if crate::store::STORE => check(" · Updates come from the Microsoft Store"),
-        Status::Unknown => check(""),
-        Status::Looking => check(" · Looking…"),
-        Status::Latest => check(" · This is the newest"),
-        Status::Trouble => check(" · GitHub couldn't be asked"),
-        Status::Ready(o) => (format!(" · {} is ready", o.version), "Install and restart", Hit::InstallUpdate),
-    }
+fn draw_about(p: &mut Painter, r: RectF, hits: &mut Vec<(RectF, Hit)>) {
+    let st = TextStyle { size: 12.0, color: faint(0xD8), ..TextStyle::default() };
+    let line = format!("Phiên bản {} · Bản tiếng Việt cá nhân", env!("CARGO_PKG_VERSION"));
+    p.text(&line, RectF { x: r.x + 18.0, y: r.y + 40.0, w: r.w - 36.0, h: 18.0 }, &st);
+    draw_buttons(p, r.x + 18.0, r.y + 68.0, [("Trang dự án", Hit::Project)], hits);
 }
 
-fn draw_updates(p: &mut Painter, r: RectF, status: &Status, hits: &mut Vec<(RectF, Hit)>) {
-    let (words, label, hit) = update_words(status);
-    let st = TextStyle { size: 12.0, color: faint(0xD8), ..TextStyle::default() };
-    let line = format!("Version {}{words}", env!("CARGO_PKG_VERSION"));
-    p.text(&line, RectF { x: r.x + 18.0, y: r.y + 40.0, w: r.w - 36.0, h: 18.0 }, &st);
-    draw_buttons(p, r.x + 18.0, r.y + 68.0, [(label, hit), ("Project page", Hit::Project)], hits);
+fn theme_label(name: &str) -> String {
+    match name {
+        "wallpaper" => "Hình nền".into(),
+        "glass" => "Kính mờ".into(),
+        "black" => "Đen".into(),
+        "graphite" => "Than chì".into(),
+        "light" => "Sáng".into(),
+        "ocean" => "Đại dương".into(),
+        "forest" => "Rừng xanh".into(),
+        "sunset" => "Hoàng hôn".into(),
+        "rose" => "Hồng".into(),
+        "violet" => "Tím".into(),
+        _ => capitalise(name),
+    }
 }
 
 fn capitalise(s: &str) -> String {

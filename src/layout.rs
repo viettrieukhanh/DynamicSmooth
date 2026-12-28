@@ -29,6 +29,36 @@ impl RectI {
             bottom: self.bottom.max(o.bottom),
         }
     }
+    pub fn intersects(&self, o: RectI) -> bool {
+        self.left < self.right
+            && self.top < self.bottom
+            && o.left < o.right
+            && o.top < o.bottom
+            && self.left < o.right
+            && self.right > o.left
+            && self.top < o.bottom
+            && self.bottom > o.top
+    }
+    pub fn expand(&self, pad: i32) -> RectI {
+        RectI {
+            left: self.left - pad,
+            top: self.top - pad,
+            right: self.right + pad,
+            bottom: self.bottom + pad,
+        }
+    }
+}
+
+/// Window-relative pixel rectangle for clicking a resting island without
+/// blocking mouse input anywhere outside it.
+pub fn rest_click_rect(target: RectI, window: RectI, scale: f32) -> RectI {
+    let pad = (2.0 * scale).round() as i32;
+    RectI {
+        left: (target.left - window.left).max(0),
+        top: (target.top - pad - window.top).max(0),
+        right: (target.right - window.left).min(window.width()),
+        bottom: (target.bottom + pad - window.top).min(window.height()),
+    }
 }
 
 /// Float rectangle in DIPs, relative to the island content. Used by UI and panels.
@@ -84,7 +114,7 @@ impl SizeClass {
 const LEVEL_SIZE: (f32, f32) = (230.0, 38.0);
 const POPUP_SIZE: (f32, f32) = (380.0, 60.0);
 /// The idle island's body, without shoulders.
-const IDLE_WIDTH: f32 = 148.0;
+const IDLE_WIDTH: f32 = 196.0;
 const IDLE_HEIGHT: f32 = 30.0;
 /// Open and narrower than this, the tabs' contents would overlap.
 pub const OPEN_WIDTH_MIN: f32 = 520.0;
@@ -186,8 +216,8 @@ mod tests {
     #[test]
     fn the_idle_island_is_never_larger_than_the_closed_one() {
         let floating = IslandCfg { shape: Shape::Floating, ..IslandCfg::default() };
-        assert_eq!(island_size_dip(&floating, SizeClass::Idle), (148.0, 30.0));
-        assert_eq!(island_size_dip(&IslandCfg::default(), SizeClass::Idle), (172.0, 30.0));
+        assert_eq!(island_size_dip(&floating, SizeClass::Idle), (196.0, 30.0));
+        assert_eq!(island_size_dip(&IslandCfg::default(), SizeClass::Idle), (200.0, 30.0));
         let small = IslandCfg { collapsed_w: 140.0, collapsed_h: 26.0, ..floating };
         assert_eq!(island_size_dip(&small, SizeClass::Idle), (140.0, 26.0));
     }
@@ -241,8 +271,11 @@ mod tests {
     fn rect_union_and_contains() {
         let a = RectI { left: 0, top: 0, right: 10, bottom: 10 };
         let b = RectI { left: 5, top: -5, right: 20, bottom: 8 };
+        let c = RectI { left: 10, top: 0, right: 20, bottom: 10 };
         assert_eq!(a.union(&b), RectI { left: 0, top: -5, right: 20, bottom: 10 });
         assert!(a.contains(0, 0) && !a.contains(10, 10));
+        assert!(a.intersects(b) && !a.intersects(c));
+        assert_eq!(a.expand(2), RectI { left: -2, top: -2, right: 12, bottom: 12 });
         let f = RectF { x: 1.0, y: 1.0, w: 4.0, h: 4.0 };
         assert!(f.contains(1.0, 4.9) && !f.contains(5.0, 2.0));
         assert_eq!(f.inset(1.0), RectF { x: 2.0, y: 2.0, w: 2.0, h: 2.0 });
@@ -256,6 +289,13 @@ mod tests {
         assert_eq!(shoulder_dip(&hang, SizeClass::Expanded), SHOULDER_DIP);
         assert_eq!(shoulder_dip(&hang, SizeClass::Slim), 0.0);
         assert_eq!(shoulder_dip(&float, SizeClass::Expanded), 0.0);
+    }
+
+    #[test]
+    fn rest_click_rect_clips_to_island_strip_only() {
+        let win = RectI { left: 650, top: 0, right: 1270, bottom: 310 };
+        let slim = RectI { left: 900, top: 2, right: 1020, bottom: 8 };
+        assert_eq!(rest_click_rect(slim, win, 1.0), RectI { left: 250, top: 0, right: 370, bottom: 10 });
     }
 
     #[test]

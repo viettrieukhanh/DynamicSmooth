@@ -1,4 +1,5 @@
 pub mod edit;
+pub mod edit_proxy;
 pub mod field;
 pub mod hit;
 pub mod painter;

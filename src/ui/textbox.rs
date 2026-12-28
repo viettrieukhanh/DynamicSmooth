@@ -33,6 +33,7 @@ const CTRL_BACKSPACE: char = '\u{7f}';
 pub struct TextBox {
     text: Text,
     pub keys: Keyboard,
+    ime_comp: String,
     /// As drawn last: where, and the lines.
     area: RectF,
     lines: Option<IDWriteTextLayout>,
@@ -60,9 +61,40 @@ impl TextBox {
     /// Another text, with the caret at its end.
     pub fn set(&mut self, text: &str) {
         self.text = Text::new(text);
+        self.ime_comp.clear();
         self.lines = None;
         self.scroll = 0.0;
         self.moved();
+    }
+
+    pub fn state(&self) -> (&str, usize, usize) {
+        let s = self.text.selection();
+        (self.text(), s.start, s.end)
+    }
+
+    pub fn set_state(&mut self, text: &str, start: usize, end: usize) {
+        self.ime_comp.clear();
+        self.text.sync(text, start, end);
+        self.moved();
+    }
+
+    pub fn on_ime_comp(&mut self, comp: &str) {
+        self.ime_comp = comp.to_string();
+        self.moved();
+    }
+
+    pub fn on_ime_commit(&mut self, committed: &str) {
+        self.ime_comp.clear();
+        if !committed.is_empty() {
+            self.text.insert(committed);
+            self.moved();
+        }
+    }
+
+    /// Caret bottom-left in island DIPs for positioning any OS IME popup.
+    pub fn ime_caret_dip(&self) -> Option<(f32, f32)> {
+        let (x, y, h) = self.caret()?;
+        Some(((self.area.x + x).min(self.area.x + self.area.w), self.area.y - self.scroll + y + h))
     }
 
     fn moved(&mut self) {
@@ -188,6 +220,20 @@ impl TextBox {
         self.moved();
     }
 
+    /// Processes a typed character with built-in Vietnamese Unicode Telex rules.
+    pub fn on_char_telex(&mut self, c: char, hwnd: HWND) {
+        if !c.is_control()
+            && c.is_ascii_alphabetic()
+            && self.text.selection().is_empty()
+            && let Some((from, rep)) = crate::notes::telex::transform_word(self.text(), self.text.caret(), c)
+        {
+            self.text.replace_before_caret(from, &rep);
+            self.moved();
+            return;
+        }
+        self.on_char(c, hwnd);
+    }
+
     fn copy(&self, hwnd: HWND) {
         if self.text.selection().is_empty() {
             return;
@@ -205,43 +251,84 @@ impl TextBox {
         let theme = p.theme.clone();
         let st = TextStyle { size, color: theme.text, ..TextStyle::default() };
         self.area = r;
-        self.lines = p.lines(self.text(), r.w, &st);
-        let Some(lines) = self.lines.clone() else { return };
-        let caret = self.caret();
+        let (lines, caret, empty, comp_rects) = {
+            let sel = self.text.selection();
+            let composing = self.keys.active() && !self.ime_comp.is_empty();
+            let (display, comp_range): (std::borrow::Cow<'_, str>, Option<(usize, usize)>) = if composing {
+                let mut s = String::with_capacity(self.text().len() + self.ime_comp.len());
+                s.push_str(&self.text()[..sel.start]);
+                let start = s.len();
+                s.push_str(&self.ime_comp);
+                let end = s.len();
+                s.push_str(&self.text()[sel.end..]);
+                (std::borrow::Cow::Owned(s), Some((start, end)))
+            } else {
+                (std::borrow::Cow::Borrowed(self.text()), None)
+            };
+            let Some(lines) = p.lines(&display, r.w, &st) else {
+                self.lines = None;
+                return;
+            };
+            let comp_caret = comp_range.and_then(|(_, end)| {
+                let (mut x, mut y, mut m) = (0f32, 0f32, DWRITE_HIT_TEST_METRICS::default());
+                unsafe {
+                    lines
+                        .HitTestTextPosition(to_utf16(&display, end), false, &mut x, &mut y, &mut m)
+                        .ok()
+                        .map(|()| (x, y, m.height))
+                }
+            });
+            let comp_rects = comp_range
+                .map(|(start, end)| range_rects(&lines, &display, start, end, (0.0, 0.0)))
+                .unwrap_or_default();
+            (lines, comp_caret, display.is_empty(), comp_rects)
+        };
+        self.lines = Some(lines.clone());
+        let caret = caret.or_else(|| self.caret());
         if let Some((_, y, h)) = caret.filter(|_| std::mem::take(&mut self.follow)) {
             self.scroll = into_view(self.scroll, y, y + h, r.h);
         }
         self.scroll = self.scroll.min(self.height().unwrap_or(0.0) - r.h).max(0.0);
         p.push_clip(r);
         let origin = (r.x, r.y - self.scroll);
-        if self.keys.active() {
+        if self.keys.active() && comp_rects.is_empty() {
             for s in self.selected_lines(&lines, origin) {
                 p.round_rect(s, 2.0, Rgba(theme.accent.0, theme.accent.1, theme.accent.2, 0x55));
             }
         }
         p.draw_lines(&lines, origin.0, origin.1, theme.text);
+        for mut u in comp_rects {
+            u.x += origin.0;
+            u.y += origin.1 + u.h - 1.5;
+            u.h = 1.5;
+            p.round_rect(u, 0.75, theme.accent);
+        }
         if let Some((x, y, h)) = caret.filter(|_| self.keys.active()) {
             let x = (origin.0 + x).min(r.x + r.w - CARET_W);
             p.round_rect(RectF { x, y: origin.1 + y, w: CARET_W, h }, CARET_W / 2.0, theme.text);
         }
         p.pop_clip();
-        if self.text().is_empty() && !self.keys.active() {
+        if empty && !self.keys.active() {
             p.text(hint, RectF { h: size * 1.4, ..r }, &TextStyle { color: theme.subtext, ..st });
         }
     }
 
     fn selected_lines(&self, lines: &IDWriteTextLayout, (x, y): (f32, f32)) -> Vec<RectF> {
         let s = self.text.selection();
-        if s.is_empty() {
-            return Vec::new();
-        }
-        let (from, to) = (to_utf16(self.text(), s.start), to_utf16(self.text(), s.end));
-        let mut found = vec![DWRITE_HIT_TEST_METRICS::default(); MAX_LINES];
-        let mut n = 0;
-        // More than fit: the first ones are still filled in.
-        let _ = unsafe { lines.HitTestTextRange(from, to - from, x, y, Some(&mut found), &mut n) };
-        found.iter().take((n as usize).min(MAX_LINES)).map(|m| RectF { x: m.left, y: m.top, w: m.width.max(3.0), h: m.height }).collect()
+        range_rects(lines, self.text(), s.start, s.end, (x, y))
     }
+}
+
+fn range_rects(lines: &IDWriteTextLayout, text: &str, start: usize, end: usize, (x, y): (f32, f32)) -> Vec<RectF> {
+    if start >= end {
+        return Vec::new();
+    }
+    let (from, to) = (to_utf16(text, start), to_utf16(text, end));
+    let mut found = vec![DWRITE_HIT_TEST_METRICS::default(); MAX_LINES];
+    let mut n = 0;
+    // More than fit: the first ones are still filled in.
+    let _ = unsafe { lines.HitTestTextRange(from, to - from, x, y, Some(&mut found), &mut n) };
+    found.iter().take((n as usize).min(MAX_LINES)).map(|m| RectF { x: m.left, y: m.top, w: m.width.max(3.0), h: m.height }).collect()
 }
 
 #[cfg(test)]
@@ -324,5 +411,19 @@ mod tests {
     fn long_texts_scroll_to_where_one_writes() {
         let b = with(&"line\n".repeat(40));
         assert!(b.scroll > 400.0);
+    }
+
+    #[test]
+    fn ime_composition_renders_and_commits_vietnamese() {
+        let mut b = with("xin ");
+        b.keys.focus(HWND::default());
+        b.on_ime_comp("chào");
+        drawn(&mut b);
+        assert_eq!(b.text(), "xin ");
+        b.on_ime_commit("chào");
+        assert_eq!(b.text(), "xin chào");
+        assert!(b.ime_comp.is_empty());
+        b.on_char('á', HWND::default());
+        assert_eq!(b.text(), "xin chàoá");
     }
 }

@@ -36,15 +36,18 @@ const GLYPH_DELETE: char = '\u{E74D}';
 pub enum NoteAction {
     New,
     Open(usize),
+    /// Toggles the built-in pure Unicode Telex engine (for setups without an active OS IME).
+    ToggleTelex,
     /// The open one; only the second click does it.
     Delete,
 }
 
-#[derive(Default)]
 pub struct NotesPanel {
     notes: Vec<Note>,
     open: usize,
     text: TextBox,
+    /// Built-in Vietnamese Unicode Telex engine (ON by default because UniKey skips tool overlays).
+    telex: bool,
     /// Where they are kept, once read.
     file: Option<PathBuf>,
     /// Written in since it was saved.
@@ -55,6 +58,24 @@ pub struct NotesPanel {
     /// The list as drawn last, to know what the wheel is over.
     list: RectF,
     over_list: bool,
+}
+
+impl Default for NotesPanel {
+    fn default() -> Self {
+        Self {
+            notes: Vec::new(),
+            open: 0,
+            text: TextBox::default(),
+            telex: true,
+            file: None,
+            dirty: false,
+            saved_at: 0,
+            delete_armed: None,
+            scroll: 0.0,
+            list: RectF::default(),
+            over_list: false,
+        }
+    }
 }
 
 fn faint(c: Rgba, a: u8) -> Rgba {
@@ -130,7 +151,7 @@ impl NotesPanel {
         p.round_rect(new, ROW_H / 2.0, faint(theme.text, 0x1C));
         p.icon(GLYPH_NEW, RectF { x: new.x + 10.0, w: 16.0, ..new }, 11.0, theme.accent);
         let full = self.notes.iter().filter(|n| !n.is_blank()).count() >= MOST;
-        p.text(if full { "No more fit" } else { "New note" }, RectF { x: new.x + 34.0, w: new.w - 40.0, ..new }, &TextStyle { size: 12.5, weight: 600, color: theme.text, ..TextStyle::default() });
+        p.text(if full { "Đã đầy ghi chú" } else { "Ghi chú mới" }, RectF { x: new.x + 34.0, w: new.w - 40.0, ..new }, &TextStyle { size: 12.5, weight: 600, color: theme.text, ..TextStyle::default() });
         hits.push(HitRegion { rect: new, action: Action::Note(NoteAction::New), drag: false });
 
         let list = RectF { y: r.y + ROW_H + 6.0, h: r.h - ROW_H - 6.0, ..r };
@@ -161,18 +182,37 @@ impl NotesPanel {
         p.round_rect(r, RADIUS, faint(theme.text, if self.text.keys.active() { 0x1C } else { 0x12 }));
         let foot = RectF { x: r.x + PAD, y: r.y + r.h - FOOT_H - 6.0, w: r.w - 2.0 * PAD, h: FOOT_H };
         let area = RectF { x: r.x + PAD, y: r.y + PAD - 2.0, w: r.w - 2.0 * PAD, h: foot.y - r.y - PAD - 2.0 };
-        self.text.draw(p, area, "Write something down…", TEXT);
-        let Some(n) = self.notes.get(self.open).filter(|n| !n.is_blank()) else { return };
+        self.text.draw(p, area, "Viết gì đó…", TEXT);
         let small = TextStyle { size: 11.0, color: theme.subtext, ..TextStyle::default() };
+        let telex_pill = RectF { x: foot.x, y: foot.y + 1.0, w: 48.0, h: foot.h - 2.0 };
+        p.round_rect(
+            telex_pill,
+            telex_pill.h / 2.0,
+            if self.telex { faint(theme.accent, 0x38) } else { faint(theme.text, 0x16) },
+        );
+        p.text(
+            "Telex",
+            telex_pill,
+            &TextStyle {
+                weight: if self.telex { 600 } else { 400 },
+                color: if self.telex { theme.accent } else { theme.subtext },
+                align: Align::Center,
+                ..small
+            },
+        );
+        hits.push(HitRegion { rect: telex_pill, action: Action::Note(NoteAction::ToggleTelex), drag: false });
+
+        let Some(n) = self.notes.get(self.open).filter(|n| !n.is_blank()) else { return };
         let words = match relative_time(now_unix_ms(), n.at_ms).as_str() {
-            "now" => "Saved just now".to_string(),
-            ago => format!("Saved {ago} ago"),
+            "vừa xong" => "Vừa lưu".to_string(),
+            ago => format!("Đã lưu {ago} trước"),
         };
-        p.text(if self.dirty { "…" } else { &words }, RectF { w: foot.w - 110.0, ..foot }, &small);
+        let meta = RectF { x: foot.x + 56.0, w: (foot.w - 160.0).max(40.0), ..foot };
+        p.text(if self.dirty { "…" } else { &words }, meta, &small);
         let bin = if clear_confirmed(self.delete_armed, tick_ms()) {
             let b = RectF { x: foot.x + foot.w - 96.0, w: 100.0, ..foot };
             p.round_rect(b, b.h / 2.0, faint(DANGER, 0x33));
-            p.text("Delete it?", b, &TextStyle { weight: 600, color: DANGER, align: Align::Center, ..small });
+            p.text("Xóa ghi chú?", b, &TextStyle { weight: 600, color: DANGER, align: Align::Center, ..small });
             b
         } else {
             let b = RectF { x: foot.x + foot.w - 20.0, w: 24.0, ..foot };
@@ -195,6 +235,7 @@ impl Panel for NotesPanel {
     }
 
     fn on_close(&mut self, _ctx: &mut Ctx) {
+        self.text.on_ime_comp("");
         self.text.keys.release();
         self.written();
         self.save(true);
@@ -222,6 +263,11 @@ impl Panel for NotesPanel {
                 self.text.keys.focus(ctx.hwnd);
             }
             NoteAction::Open(i) => self.open_note(*i),
+            NoteAction::ToggleTelex => {
+                self.telex = !self.telex;
+                self.text.on_ime_comp("");
+                self.text.keys.focus(ctx.hwnd);
+            }
             NoteAction::Delete => self.delete(),
         }
         true
@@ -241,10 +287,53 @@ impl Panel for NotesPanel {
             return false;
         }
         if c == '\u{1b}' {
+            self.text.on_ime_comp("");
             self.text.keys.release();
             return true;
         }
-        self.text.on_char(c, ctx.hwnd);
+        if self.telex {
+            self.text.on_char_telex(c, ctx.hwnd);
+        } else {
+            self.text.on_char(c, ctx.hwnd);
+        }
+        self.written();
+        true
+    }
+
+    fn on_ime_comp(&mut self, s: &str, _ctx: &mut Ctx) -> bool {
+        if !self.text.keys.active() {
+            return false;
+        }
+        self.text.on_ime_comp(s);
+        true
+    }
+
+    fn on_ime_commit(&mut self, s: &str, _ctx: &mut Ctx) -> bool {
+        if !self.text.keys.active() {
+            return false;
+        }
+        self.text.on_ime_commit(s);
+        self.written();
+        true
+    }
+
+    fn ime_pos(&self) -> Option<(f32, f32)> {
+        self.text.keys.active().then(|| self.text.ime_caret_dip()).flatten()
+    }
+
+    fn edit_state(&self) -> Option<(&str, usize, usize)> {
+        None
+    }
+
+    fn keep_activatable(&self) -> bool {
+        self.text.keys.active()
+    }
+
+    fn sync_edit(&mut self, text: &str, start: usize, end: usize, _ctx: &mut Ctx) -> bool {
+        if !self.text.keys.active() {
+            return false;
+        }
+        self.text.set_state(text, start, end);
         self.written();
         true
     }
@@ -351,6 +440,26 @@ mod tests {
         n.delete();
         assert_eq!((n.notes.len(), n.text.text()), (1, ""));
         std::fs::remove_file(kept::test_file("notes-delete")).unwrap();
+    }
+
+    #[test]
+    fn telex_default_on_converts_vietnamese_and_toggles_cleanly() {
+        let mut n = panel("notes-telex");
+        n.text.keys.focus(HWND::default());
+        assert!(n.telex);
+        assert!(n.edit_state().is_none());
+        assert!(n.keep_activatable());
+
+        "Gox tieengs Vieetj".chars().for_each(|c| n.text.on_char_telex(c, HWND::default()));
+        n.written();
+        assert_eq!(n.text.text(), "Gõ tiếng Việt");
+
+        n.telex = false;
+        assert!(n.edit_state().is_none());
+        assert!(n.keep_activatable());
+        n.text.on_char('s', HWND::default());
+        assert_eq!(n.text.text(), "Gõ tiếng Việts");
+        n.dirty = false;
     }
 
     #[test]

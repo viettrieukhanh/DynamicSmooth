@@ -4,6 +4,7 @@
 /// `text` with `key = value` set inside `[table]` ("" = top level).
 /// `value` is already TOML (`true`, `250`, `"glass"`, `["a"]`).
 pub fn set_value(text: &str, table: &str, key: &str, value: &str) -> String {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let entry = format!("{key} = {value}");
@@ -142,8 +143,8 @@ mod tests {
 
     #[test]
     fn appends_a_missing_table() {
-        assert_eq!(set_value("theme = \"glass\"\n", "music", "lyrics", "true"), "theme = \"glass\"\n\n[music]\nlyrics = true\n");
-        assert_eq!(set_value("", "music", "lyrics", "true"), "[music]\nlyrics = true\n");
+        assert_eq!(set_value("theme = \"glass\"\n", "music", "tint", "true"), "theme = \"glass\"\n\n[music]\ntint = true\n");
+        assert_eq!(set_value("", "music", "tint", "true"), "[music]\ntint = true\n");
     }
 
     #[test]
@@ -167,8 +168,14 @@ mod tests {
     }
 
     #[test]
+    fn bom_before_first_key_is_handled_cleanly() {
+        let t = "\u{FEFF}theme = \"glass\"\n[island]\n";
+        assert_eq!(set_value(t, "", "theme", "\"ocean\""), "theme = \"ocean\"\n[island]\n");
+    }
+
+    #[test]
     fn toml_strings_are_escaped() {
         assert_eq!(toml_string(r#"a"b\c"#), r#""a\"b\\c""#);
-        assert_eq!(toml_array(&["music".into(), "taskmgr".into()]), "[\"music\", \"taskmgr\"]");
+        assert_eq!(toml_array(&["music".into(), "tools".into()]), "[\"music\", \"tools\"]");
     }
 }

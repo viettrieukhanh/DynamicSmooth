@@ -18,8 +18,9 @@ use super::store::NotifItem;
 use crate::events::{AppEvent, EventSender};
 use crate::log;
 
-/// Fallback poll period when Windows won't send change events to this app.
-const POLL_MS: u64 = 3000;
+/// Safety-net poll period alongside `NotificationChanged` (many sparse-package
+/// desktop apps accept event registration yet never receive callbacks).
+const POLL_MS: u64 = 2000;
 /// 100 ns ticks between 1601-01-01 and 1970-01-01.
 const EPOCH_DIFF_TICKS: i64 = 116_444_736_000_000_000;
 
@@ -97,14 +98,15 @@ impl Drop for Listener {
 
 fn run(tx: &EventSender, rx: &Receiver<Cmd>, refresh: Sender<Cmd>) -> windows::core::Result<()> {
     let l = UserNotificationListener::Current()?;
-    let status = l.RequestAccessAsync()?.join()?;
+    let status = match l.GetAccessStatus() {
+        Ok(s) if s == UserNotificationListenerAccessStatus::Allowed => s,
+        _ => l.RequestAccessAsync()?.join()?,
+    };
     if status != UserNotificationListenerAccessStatus::Allowed {
         tx.send(AppEvent::NotificationAccess(false));
         return Ok(());
     }
     tx.send(AppEvent::NotificationAccess(true));
-    // Change events are the cheap path; many desktop apps don't get them,
-    // so fall back to polling while the island is on screen.
     let handler = TypedEventHandler::new(move |_, _| {
         let _ = refresh.send(Cmd::Refresh);
         Ok(())
@@ -117,13 +119,30 @@ fn run(tx: &EventSender, rx: &Receiver<Cmd>, refresh: Sender<Cmd>) -> windows::c
     Ok(())
 }
 
+fn poll_wait(active: bool) -> Option<Duration> {
+    active.then_some(Duration::from_millis(POLL_MS))
+}
+
 /// Keeps the UI's list up to date until the handle is dropped.
 fn serve(l: &UserNotificationListener, tx: &EventSender, rx: &Receiver<Cmd>, events: bool) {
-    log::debug(&format!("notifications: change events {}", if events { "on" } else { "off, polling" }));
+    log::debug(&format!("notifications: change events {} (polling {}ms)", if events { "on" } else { "off" }, POLL_MS));
     let mut active = true;
     let mut last = 0u64;
+    let mut avatar_cache: std::collections::HashMap<u32, Option<String>> = std::collections::HashMap::new();
     let mut send = |l: &UserNotificationListener| match read_all(l) {
-        Ok(items) => {
+        Ok(mut items) => {
+            let live_ids: std::collections::HashSet<u32> = items.iter().map(|i| i.id).collect();
+            avatar_cache.retain(|id, _| live_ids.contains(id));
+            let missing: Vec<u32> = items.iter().map(|i| i.id).filter(|id| !avatar_cache.contains_key(id)).collect();
+            if !missing.is_empty() {
+                let found = super::avatar::lookup_avatars(&missing);
+                for id in missing {
+                    avatar_cache.insert(id, found.get(&id).cloned());
+                }
+            }
+            for it in &mut items {
+                it.avatar = avatar_cache.get(&it.id).cloned().flatten();
+            }
             let h = digest(&items);
             if h != last {
                 last = h;
@@ -133,7 +152,7 @@ fn serve(l: &UserNotificationListener, tx: &EventSender, rx: &Receiver<Cmd>, eve
         Err(e) => log::debug(&format!("notifications read failed: {e}")),
     };
     send(l);
-    while let Some(cmd) = next(rx, (active && !events).then_some(Duration::from_millis(POLL_MS))) {
+    while let Some(cmd) = next(rx, poll_wait(active)) {
         match cmd {
             Cmd::Active(on) => {
                 active = on;
@@ -183,9 +202,15 @@ fn read_all(l: &UserNotificationListener) -> windows::core::Result<Vec<NotifItem
 }
 
 fn to_item(n: &UserNotification) -> windows::core::Result<NotifItem> {
-    let info = n.AppInfo()?;
-    let app = info.DisplayInfo().and_then(|d| d.DisplayName()).map(|s| s.to_string_lossy()).unwrap_or_default();
-    let aumid = info.AppUserModelId().map(|s| s.to_string_lossy()).unwrap_or_default();
+    let info = n.AppInfo().ok();
+    let app = info
+        .as_ref()
+        .and_then(|i| i.DisplayInfo().ok())
+        .and_then(|d| d.DisplayName().ok())
+        .map(|s| s.to_string_lossy())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Windows".into());
+    let aumid = info.as_ref().and_then(|i| i.AppUserModelId().ok()).map(|s| s.to_string_lossy()).unwrap_or_default();
     let lines: Vec<String> = n
         .Notification()?
         .Visual()?
@@ -195,7 +220,7 @@ fn to_item(n: &UserNotification) -> windows::core::Result<NotifItem> {
         .unwrap_or_default();
     let (title, body) = split_text(&lines);
     let at_ms = winrt_time_to_unix_ms(n.CreationTime()?.universal_time);
-    Ok(NotifItem { id: n.Id()?, aumid, app, title, body, at_ms })
+    Ok(NotifItem { id: n.Id()?, aumid, app, title, body, at_ms, avatar: None })
 }
 
 fn digest(items: &[NotifItem]) -> u64 {
@@ -227,6 +252,12 @@ mod tests {
         assert!(matches!(next(&rx, soon), Some(Cmd::Dismiss(7))));
         assert!(next(&rx, soon).is_none());
         drop(windows);
+    }
+
+    #[test]
+    fn poll_wait_stays_active_unless_paused_or_hidden() {
+        assert_eq!(poll_wait(true), Some(Duration::from_millis(POLL_MS)));
+        assert_eq!(poll_wait(false), None);
     }
 
     #[test]

@@ -5,25 +5,26 @@
 
 use std::cell::Cell;
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND, LPARAM, PROPERTYKEY, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND, LPARAM, PROPERTYKEY, RECT, WPARAM};
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DeregisterShellHookWindow, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EnumWindows, FindWindowExW, GA_ROOT,
-    GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetPropW, GetWindow, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, OBJID_WINDOW, PostMessageW,
-    IsIconic, RegisterShellHookWindow, RegisterWindowMessageW, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindow,
-    SwitchToThisWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    BringWindowToTop, DeregisterShellHookWindow, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EnumWindows, FindWindowExW,
+    GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetPropW, GetWindow,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, IsZoomed, OBJID_WINDOW, PostMessageW, RegisterShellHookWindow, RegisterWindowMessageW,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
+    SetWindowPos, ShowWindow, ShowWindowAsync, SwitchToThisWindow, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR, w};
 
 use super::tasks::{TaskWindow, WinFacts, counts_as_task};
+use crate::controls::system::exe_path;
 use crate::events::WM_APP_TASKS;
-use crate::taskmgr::sys::exe_path;
 
 /// `PKEY_AppUserModel_ID` (propkey.h), the app a window belongs to.
 pub(super) const PKEY_APP_USER_MODEL_ID: PROPERTYKEY =
@@ -160,16 +161,71 @@ pub fn task_handles() -> Vec<isize> {
     out
 }
 
-/// Brings a window forward, restoring it if minimised. The dock just took
-/// the user's click, so Windows lets us set the foreground.
+/// Taskbar-style windows currently cloaked (e.g. on another virtual desktop).
+pub fn enum_cloaked_tasks() -> Vec<TaskWindow> {
+    unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let out = unsafe { &mut *(lp.0 as *mut Vec<TaskWindow>) };
+        let mut f = facts(hwnd);
+        if f.cloaked {
+            f.cloaked = false;
+            if counts_as_task(&f) {
+                out.extend(describe(hwnd));
+            }
+        }
+        BOOL(1)
+    }
+    let mut out: Vec<TaskWindow> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut Vec<TaskWindow> as isize));
+    }
+    out
+}
+
+/// Distinct running executable paths matching `app` or `aumid` (including tray-minimized apps).
+pub fn running_exes_matching(aumid: &str, app: &str) -> Vec<String> {
+    let aumid_lc = aumid.trim().to_ascii_lowercase();
+    let app_lc = app.trim().to_ascii_lowercase();
+    unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let out = unsafe { &mut *(lp.0 as *mut Vec<String>) };
+        let (_, exe) = process_of(hwnd);
+        if !exe.is_empty() && !out.contains(&exe) {
+            out.push(exe);
+        }
+        BOOL(1)
+    }
+    let mut all: Vec<String> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut all as *mut Vec<String> as isize));
+    }
+    all.into_iter()
+        .filter(|exe| {
+            let file = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
+            let stem = file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file).to_ascii_lowercase();
+            stem.len() >= 3
+                && ((!app_lc.is_empty() && (stem == app_lc || app_lc.contains(&stem) || stem.contains(&app_lc)))
+                    || (!aumid_lc.is_empty() && aumid_lc.contains(&stem)))
+        })
+        .collect()
+}
+
+/// Brings a window forward, restoring it if minimised. Uses `AttachThreadInput`
+/// so clicks from non-activating overlay windows still switch foreground cleanly.
 pub fn activate(h: isize) {
     let hwnd = HWND(h as *mut _);
     unsafe {
+        let fg = GetForegroundWindow();
+        let fg_tid = if !fg.0.is_null() { GetWindowThreadProcessId(fg, None) } else { 0 };
+        let cur_tid = GetCurrentThreadId();
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
+        let _ = BringWindowToTop(hwnd);
         if !SetForegroundWindow(hwnd).as_bool() {
             SwitchToThisWindow(hwnd, true);
+        }
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
         }
     }
 }
@@ -185,6 +241,46 @@ pub fn close(h: isize) {
     unsafe {
         let _ = PostMessageW(Some(HWND(h as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
+}
+
+/// Returns `(rect, was_maximized)` for a window (using `rcNormalPosition` when minimized).
+pub fn window_placement_info(h: isize) -> Option<(crate::layout::RectI, bool)> {
+    let hwnd = HWND(h as *mut _);
+    unsafe {
+        let zoomed = IsZoomed(hwnd).as_bool();
+        if IsIconic(hwnd).as_bool() {
+            let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            GetWindowPlacement(hwnd, &mut wp).ok()?;
+            let r = wp.rcNormalPosition;
+            return Some((crate::layout::RectI { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, zoomed));
+        }
+        let mut r = RECT::default();
+        GetWindowRect(hwnd, &mut r).ok()?;
+        Some((crate::layout::RectI { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, zoomed))
+    }
+}
+
+/// Moves `h` asynchronously to `rect` (re-maximizing if requested) and focuses it.
+pub fn move_window_to(h: isize, rect: crate::layout::RectI, remaximize: bool) {
+    let hwnd = HWND(h as *mut _);
+    unsafe {
+        if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            rect.left,
+            rect.top,
+            rect.width(),
+            rect.height(),
+            SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        if remaximize {
+            let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
+        }
+    }
+    activate(h);
 }
 
 /// The foreground window, as a raw handle.

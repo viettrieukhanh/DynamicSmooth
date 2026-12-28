@@ -1,4 +1,5 @@
 pub mod dragout;
+pub mod hotkey;
 pub mod imaging;
 pub mod panel;
 pub mod secret;

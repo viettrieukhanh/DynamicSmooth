@@ -4,9 +4,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use windows::Win32::Foundation::{LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect, GetWindowThreadProcessId, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP};
 
 use super::bar::{BarHit, TRAY_ICON, centred};
 use super::buttons::OpenFlyout;
@@ -36,6 +38,28 @@ pub(super) struct TrayView {
     bitmaps: HashMap<(TrayId, isize, i32), Option<ID2D1Bitmap1>>,
     /// The left button's next release ends a double click already sent.
     swallow_up: bool,
+}
+
+/// Returns true for empty paths or critical Windows/self executables that
+/// must never be terminated via `Shift+Right-Click`.
+pub fn is_protected_tray_exe(path: &str) -> bool {
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(path).trim().to_ascii_lowercase();
+    if file.is_empty() {
+        return true;
+    }
+    matches!(
+        file.as_str(),
+        "explorer.exe"
+            | "dwm.exe"
+            | "csrss.exe"
+            | "winlogon.exe"
+            | "svchost.exe"
+            | "sihost.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "textinputhost.exe"
+            | "pixelperch.exe"
+    )
 }
 
 fn guid_of(id: TrayId) -> Option<u128> {
@@ -165,6 +189,11 @@ impl Host {
 
     /// Passes a button message on an icon to its app as Windows does.
     fn tray_click(&mut self, icon: &Icon, msg: u32) {
+        if msg == WM_RBUTTONUP && unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 } {
+            self.tip.hide();
+            self.kill_tray_app(icon);
+            return;
+        }
         let click = match msg {
             WM_LBUTTONDBLCLK => {
                 self.tray_view.swallow_up = true;
@@ -207,6 +236,39 @@ impl Host {
             self.silent_menu(i, icon, anchor);
         } else if click == TrayClick::Left {
             crate::controls::system::open(&icon.exe);
+        }
+    }
+
+    fn kill_tray_app(&mut self, icon: &Icon) {
+        let hwnd = HWND(super::tray::wide_handle(icon.hwnd) as *mut _);
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid == 0 || pid == std::process::id() || is_protected_tray_exe(&icon.exe) {
+            return;
+        }
+        if let Some(real_exe) = crate::controls::system::exe_path(pid)
+            && is_protected_tray_exe(&real_exe)
+        {
+            return;
+        }
+        match unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
+            Ok(h) => {
+                let ok = unsafe { TerminateProcess(h, 1) }.is_ok();
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                if ok {
+                    if let Some(t) = &self.tray {
+                        t.remove_window(icon.hwnd);
+                    }
+                    self.on_tray_changed();
+                } else {
+                    log::debug("tray kill: TerminateProcess failed");
+                }
+            }
+            Err(_) => log::debug("tray kill: OpenProcess denied (admin app)"),
         }
     }
 
@@ -310,21 +372,36 @@ impl Host {
             },
             BarHit::Task(g) => self.task_tip(i, g),
             BarHit::Clock => clock::long_date(),
-            BarHit::Start => "Start".into(),
-            BarHit::Search => "Search".into(),
-            BarHit::Chevron => "Show hidden icons".into(),
-            BarHit::More => "More apps".into(),
+            BarHit::Start => "Bắt đầu".into(),
+            BarHit::Search => "Tìm kiếm".into(),
+            BarHit::Chevron => "Hiện biểu tượng ẩn".into(),
+            BarHit::More => "Ứng dụng khác".into(),
             BarHit::Mic => match (&self.tray_view.mic_use, self.mic) {
-                (_, Some(true)) => "Microphone is muted".into(),
+                (_, Some(true)) => "Micrô đang tắt tiếng".into(),
                 (Some(who), _) if !who.is_empty() => who.clone(),
-                (Some(_), _) => "Microphone in use".into(),
-                _ => "Microphone".into(),
+                (Some(_), _) => "Micrô đang được dùng".into(),
+                _ => "Micrô".into(),
             },
+            BarHit::Network => self.network.tooltip(),
             BarHit::Battery => String::new(),
-            BarHit::Desktop => "Show desktop".into(),
+            BarHit::Desktop => "Hiện màn hình nền".into(),
         };
         let Some(anchor) = self.bars[i].part_on_screen(part) else { return };
         let mon = self.bars[i].monitor.clone();
         self.tip.show(&self.dev, &self.text, &self.theme, &text, anchor, &mon, self.side);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_tray_executables_are_never_killed() {
+        assert!(is_protected_tray_exe(""));
+        assert!(is_protected_tray_exe(r"C:\Windows\explorer.exe"));
+        assert!(is_protected_tray_exe(r"C:\Windows\System32\svchost.exe"));
+        assert!(is_protected_tray_exe(r"D:\DynamicPC\PixelPerch\app\pixelperch.exe"));
+        assert!(!is_protected_tray_exe(r"C:\Users\me\AppData\Local\Discord\Discord.exe"));
     }
 }

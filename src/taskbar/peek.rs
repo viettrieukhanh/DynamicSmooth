@@ -6,21 +6,22 @@
 use std::sync::Once;
 
 use windows::Foundation::Numerics::Vector2;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
     DWMWA_USE_HOSTBACKDROPBRUSH, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmSetWindowAttribute, DwmUnregisterThumbnail,
     DwmUpdateThumbnailProperties,
 };
+use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, WM_MOUSEACTIVATE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
+    RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes,
+    SetWindowPos, ShowWindow, WM_MOUSEACTIVATE, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR, Result, w};
 
-use super::flyout::pop_origin;
 use super::geometry::{self, Side};
 use crate::config::{Rgba, Theme};
 use crate::layout::{RectF, RectI};
@@ -97,6 +98,138 @@ pub fn fitted(src: (f32, f32), area: RectF) -> RectF {
 pub enum PeekHit {
     Open(usize),
     Close(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Landing {
+    pub rect: RectI,
+    pub remaximize: bool,
+}
+
+/// True once the pointer has moved at least 10 px from the press point.
+pub fn drag_started(start: (i32, i32), cur: (i32, i32)) -> bool {
+    (cur.0 - start.0).abs().max((cur.1 - start.1).abs()) >= 10
+}
+
+/// Computes the target landing rect for a dragged preview window.
+pub fn compute_window_landing(
+    win_rect: RectI,
+    was_maximized: bool,
+    src_mon: &MonitorInfo,
+    dst_mon: &MonitorInfo,
+    drop_pt: (i32, i32),
+) -> Option<Landing> {
+    if was_maximized {
+        if src_mon.id == dst_mon.id {
+            return None;
+        }
+        return Some(Landing { rect: dst_mon.rect, remaximize: true });
+    }
+    let ratio = dst_mon.scale / src_mon.scale.max(0.5);
+    let work_w = dst_mon.rect.width().max(1);
+    let work_h = dst_mon.rect.height().max(1);
+    let w = ((win_rect.width() as f32 * ratio).round() as i32).clamp(160.min(work_w), work_w);
+    let h = ((win_rect.height() as f32 * ratio).round() as i32).clamp(120.min(work_h), work_h);
+    let left = (drop_pt.0 - w / 2).clamp(dst_mon.rect.left, dst_mon.rect.right - w);
+    let top = (drop_pt.1 - 16).clamp(dst_mon.rect.top, dst_mon.rect.bottom - h);
+    Some(Landing {
+        rect: RectI { left, top, right: left + w, bottom: top + h },
+        remaximize: false,
+    })
+}
+
+pub struct GhostOutline {
+    hwnd: HWND,
+    shown: bool,
+}
+
+impl GhostOutline {
+    pub fn new(accent: Rgba) -> Option<Self> {
+        static ONCE: Once = Once::new();
+        const GHOST_CLASS: PCWSTR = w!("PixelPerchGhost");
+        ONCE.call_once(|| unsafe {
+            if let Ok(instance) = GetModuleHandleW(None) {
+                let wc = WNDCLASSEXW {
+                    cbSize: size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(ghost_proc),
+                    hInstance: instance.into(),
+                    lpszClassName: GHOST_CLASS,
+                    ..Default::default()
+                };
+                RegisterClassExW(&wc);
+            }
+        });
+        let color = COLORREF(u32::from(accent.0) | (u32::from(accent.1) << 8) | (u32::from(accent.2) << 16));
+        let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+        let hwnd = unsafe {
+            CreateWindowExW(ex, GHOST_CLASS, w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(GetModuleHandleW(None).ok()?.into()), Some(color.0 as usize as *const _)).ok()?
+        };
+        unsafe {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 95, LWA_ALPHA);
+        }
+        Some(GhostOutline { hwnd, shown: false })
+    }
+
+    pub fn update(&mut self, rect: Option<RectI>) {
+        match rect {
+            Some(r) => {
+                unsafe {
+                    let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), r.left, r.top, r.width(), r.height(), SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                }
+                self.shown = true;
+            }
+            None if self.shown => {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+                self.shown = false;
+            }
+            None => {}
+        }
+    }
+}
+
+impl Drop for GhostOutline {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+unsafe extern "system" fn ghost_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+    use windows::Win32::UI::WindowsAndMessaging::{CREATESTRUCTW, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, SetWindowLongPtrW, WM_CREATE};
+    match msg {
+        WM_CREATE => {
+            let cs = unsafe { &*(lp.0 as *const CREATESTRUCTW) };
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize) };
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+                let col = COLORREF(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u32);
+                let brush: HBRUSH = CreateSolidBrush(col);
+                FillRect(hdc, &rc, brush);
+                let _ = DeleteObject(brush.into());
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+pub struct PeekDrag {
+    pub hwnd: isize,
+    pub start_screen: (i32, i32),
+    pub active: bool,
+    pub ghost: Option<GhostOutline>,
+    pub landing: Option<Landing>,
 }
 
 pub fn hit(cards: &[Card], x: f32, y: f32) -> Option<PeekHit> {
@@ -181,6 +314,7 @@ pub struct Peek {
     pub tracking: bool,
     /// Looks in a row that found the pointer elsewhere.
     pub away: u32,
+    pub drag: Option<PeekDrag>,
     cards: Vec<Card>,
     visual: IslandVisual,
     scale: f32,
@@ -196,8 +330,6 @@ pub struct PeekOf<'a> {
     pub monitor: &'a MonitorInfo,
     pub side: Side,
     pub windows: Vec<isize>,
-    /// Springs out of its button (rather than replacing one already up).
-    pub pops: bool,
 }
 
 impl Peek {
@@ -218,13 +350,13 @@ impl Peek {
             }
             let mut visual = IslandVisual::beneath(dev, hwnd)?;
             visual.set_pace(super::pace());
+            visual.set_motion_style(super::motion_style());
             visual.set_theme(theme)?;
+            let _ = visual.enable_shadow(dev, s, theme);
+            let pad = visual.shadow_reach_px();
+            let _ = visual.sync_shadow(rect, rect.expand(pad), false);
             visual.resize_content(dev, w as f32, h as f32)?;
             visual.set_shape(Vector2 { x: w as f32, y: h as f32 }, Vector2 { x: 0.0, y: 0.0 }, RADIUS * s, None, 0.0, false)?;
-            if of.pops {
-                let (x, y) = pop_origin(rect, of.anchor);
-                visual.pop(Vector2 { x, y }, true)?;
-            }
             Ok(visual)
         })();
         let visual = match built {
@@ -246,6 +378,7 @@ impl Peek {
             hover: None,
             tracking: false,
             away: 0,
+            drag: None,
             cards,
             visual,
             scale: s,
@@ -285,10 +418,12 @@ impl Peek {
         }
     }
 
-    pub fn show(&self) {
+    pub fn show(&mut self) {
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
+        let pad = self.visual.shadow_reach_px();
+        let _ = self.visual.sync_shadow(self.rect, self.rect.expand(pad), true);
     }
 
     /// What is under a client point (physical px).
@@ -362,5 +497,35 @@ mod tests {
         let (x, y) = mid(c[0].picture);
         assert_eq!(hit(&c, x, y), Some(PeekHit::Open(0)));
         assert_eq!(hit(&c, 1.0, 1.0), None);
+    }
+
+    #[test]
+    fn drag_threshold_and_window_landing_handle_monitors_and_maximized() {
+        assert!(!drag_started((100, 100), (105, 109)));
+        assert!(drag_started((100, 100), (110, 100)));
+
+        let m1 = MonitorInfo {
+            id: "M1".into(),
+            primary: true,
+            rect: SCREEN,
+            scale: 1.0,
+        };
+        let m2 = MonitorInfo {
+            id: "M2".into(),
+            primary: false,
+            rect: RectI { left: 1920, top: 0, right: 3840, bottom: 1080 },
+            scale: 1.5,
+        };
+        let win = RectI { left: 100, top: 100, right: 900, bottom: 700 };
+        assert_eq!(compute_window_landing(win, true, &m1, &m1, (500, 500)), None);
+        assert_eq!(
+            compute_window_landing(win, true, &m1, &m2, (2500, 400)),
+            Some(Landing { rect: m2.rect, remaximize: true })
+        );
+        let l = compute_window_landing(win, false, &m1, &m2, (2800, 500)).unwrap();
+        assert!(!l.remaximize);
+        assert_eq!((l.rect.width(), l.rect.height()), (1200, 900));
+        assert!(l.rect.left >= m2.rect.left && l.rect.right <= m2.rect.right);
+        assert!(l.rect.top >= m2.rect.top && l.rect.bottom <= m2.rect.bottom);
     }
 }

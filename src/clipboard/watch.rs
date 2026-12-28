@@ -10,11 +10,11 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL,
-    VK_V,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+    VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
-use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, IsWindow, SetForegroundWindow};
 use windows::core::{HSTRING, Result};
 
 /// Our own marker, so copying an item back isn't recorded again.
@@ -272,6 +272,13 @@ pub fn foreground() -> (HWND, Option<String>) {
     }
 }
 
+/// Returns true while any modifier or activation key is still physically held.
+pub fn any_paste_blocker_down(is_down: impl Fn(VIRTUAL_KEY) -> bool) -> bool {
+    [VK_RETURN, VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_V]
+        .into_iter()
+        .any(is_down)
+}
+
 /// Presses Ctrl+V in whatever app has keyboard focus.
 pub fn send_paste() {
     let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
@@ -284,6 +291,36 @@ pub fn send_paste() {
     unsafe {
         SendInput(&inputs, size_of::<INPUT>() as i32);
     }
+}
+
+/// Restores `target` focus if needed, waits until modifier/Enter keys are
+/// released (up to 400 ms), then sends `Ctrl+V`.
+pub fn send_paste_when_released(target: Option<HWND>, self_hwnd: HWND) {
+    let target_raw = target.map(|h| h.0 as isize);
+    let self_raw = self_hwnd.0 as isize;
+    crate::net::spawn("clip-paste", move || {
+        let self_h = HWND(self_raw as *mut _);
+        if let Some(raw) = target_raw {
+            let h = HWND(raw as *mut _);
+            unsafe {
+                if !h.is_invalid() && IsWindow(Some(h)).as_bool() && h != self_h && GetForegroundWindow() == self_h {
+                    let _ = SetForegroundWindow(h);
+                }
+            }
+        }
+        let is_down = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(i32::from(vk.0)) < 0 };
+        for _ in 0..27 {
+            if !any_paste_blocker_down(is_down) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.is_invalid() && fg != self_h {
+            send_paste();
+        }
+    });
 }
 
 /// What to put back on the clipboard for an item.
@@ -386,6 +423,14 @@ mod tests {
         assert_eq!(le32(&bmp, 2) as usize, bmp.len());
         assert_eq!(le32(&bmp, 10), 14 + 40, "pixels right after the header (32-bit, no palette)");
         assert!(bmp_from_dib(&[0; 10]).is_none(), "too short");
+    }
+
+    #[test]
+    fn paste_waits_for_enter_modifiers_and_v_key_release() {
+        assert!(!any_paste_blocker_down(|_| false));
+        assert!(any_paste_blocker_down(|vk| vk == VK_RETURN));
+        assert!(any_paste_blocker_down(|vk| vk == VK_LWIN));
+        assert!(any_paste_blocker_down(|vk| vk == VK_V));
     }
 }
 

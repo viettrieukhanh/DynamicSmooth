@@ -21,9 +21,9 @@ fn pick() -> Result<Vec<String>> {
     unsafe {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         dialog.SetOptions(dialog.GetOptions()? | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM)?;
-        dialog.SetTitle(w!("Files to convert"))?;
+        dialog.SetTitle(w!("Chọn tệp để chuyển đổi"))?;
         let pattern = HSTRING::from(pattern());
-        dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Files that can be converted"), pszSpec: PCWSTR(pattern.as_ptr()) }])?;
+        dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Các tệp hỗ trợ chuyển đổi"), pszSpec: PCWSTR(pattern.as_ptr()) }])?;
         // Fails too when it is closed without a choice.
         dialog.Show(None)?;
         let items = dialog.GetResults()?;

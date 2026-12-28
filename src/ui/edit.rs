@@ -55,10 +55,28 @@ impl Text {
         self.go_to(self.text.len(), true);
     }
 
+    /// Replaces buffer & selection cleanly from the native Win32 `EDIT` proxy.
+    pub fn sync(&mut self, text: &str, start: usize, end: usize) {
+        if self.text != text {
+            self.replace(0..self.text.len(), text, false);
+        }
+        self.go_to(start, false);
+        if end != start {
+            self.go_to(end, true);
+        }
+    }
+
     pub fn type_char(&mut self, c: char) {
         let joins = self.in_word && self.selection().is_empty() && !c.is_whitespace();
         self.replace(self.selection(), c.encode_utf8(&mut [0; 4]), joins);
         self.in_word = !c.is_whitespace();
+    }
+
+    /// Replaces `[from..self.caret]` with a Telex-converted word, keeping word undo intact.
+    pub fn replace_before_caret(&mut self, from: usize, with: &str) {
+        let from = whole(&self.text, from).min(self.caret);
+        self.replace(from..self.caret, with, true);
+        self.in_word = true;
     }
 
     /// Pasted text: line ends as ours, and nothing that can't be seen.

@@ -1,6 +1,7 @@
 //! The Notes tab: short notes, kept in `data\notes.json` by themselves.
 
 pub mod panel;
+pub mod telex;
 
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +22,7 @@ impl Note {
 
     /// Its first line with something in it.
     pub fn title(&self) -> &str {
-        self.text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("New note")
+        self.text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Ghi chú mới")
     }
 }
 
@@ -43,7 +44,7 @@ mod tests {
     #[test]
     fn a_note_is_called_by_its_first_words() {
         assert_eq!(note("\n  Shopping \nmilk", 0).title(), "Shopping");
-        assert_eq!(note(" \n", 0).title(), "New note");
+        assert_eq!(note(" \n", 0).title(), "Ghi chú mới");
     }
 
     #[test]

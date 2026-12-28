@@ -7,11 +7,14 @@
 //! - Brightness: `GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS` power notifications.
 //! - Bluetooth: `DeviceWatcher`s on connected Classic and LE devices.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothDevice, BluetoothLEDevice};
-use windows::Devices::Enumeration::{DeviceInformation, DeviceWatcher};
+use windows::Devices::Bluetooth::{BluetoothDevice, BluetoothLEDevice};
+use windows::Devices::Enumeration::{DeviceInformation, DeviceInformationUpdate, DeviceWatcher};
+use windows::Foundation::Collections::IMapView;
 use windows::Foundation::{IReference, TypedEventHandler};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, PROPERTYKEY, WPARAM};
 use windows::Win32::Media::Audio::Endpoints::{
@@ -236,8 +239,48 @@ pub fn brightness_from_broadcast(wparam: WPARAM, lparam: LPARAM) -> Option<u8> {
 
 /// `DEVPKEY_Bluetooth_Battery`, when the device exposes it.
 const BATTERY_KEY: &str = "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2";
+const AEP_CONNECTED_KEY: &str = "System.Devices.Aep.IsConnected";
+const AEP_ADDR_KEY: &str = "System.Devices.Aep.DeviceAddress";
+const BT_DEDUP_WINDOW: Duration = Duration::from_millis(2500);
+const BT_BATTERY_RETRY_DELAY: Duration = Duration::from_millis(700);
 
-/// Watches for Bluetooth devices connecting (Classic and LE).
+#[derive(Clone, Debug)]
+struct TrackedBt {
+    name: String,
+    addr_hint: String,
+    connected: bool,
+    connected_at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct BtWatchState {
+    devices: HashMap<String, TrackedBt>,
+    /// `(connected, emitted_at, had_battery)` per normalized device key to
+    /// coalesce Classic + BLE dual-mode duplicates within `BT_DEDUP_WINDOW`.
+    last_emit: HashMap<String, (bool, Instant, bool)>,
+}
+
+impl BtWatchState {
+    fn should_emit(&mut self, key: &str, connected: bool, has_battery: bool, now: Instant) -> bool {
+        if let Some(&(prev_conn, at, prev_bat)) = self.last_emit.get(key) {
+            if prev_conn == connected && now.duration_since(at) < BT_DEDUP_WINDOW {
+                // Allow one follow-up emission when late battery arrives for a fresh connection.
+                if !(connected && !prev_bat && has_battery) {
+                    return false;
+                }
+            }
+        }
+        self.last_emit.insert(key.to_string(), (connected, now, has_battery));
+        true
+    }
+}
+
+fn bt_dedup_key(name: &str) -> String {
+    crate::controls::bluetooth::strip_le_prefix(name).to_ascii_lowercase()
+}
+
+/// Watches paired Bluetooth Classic and LE devices for connect and disconnect
+/// transitions, enriching icons and late-arriving PnP battery readings.
 pub struct BluetoothWatch {
     watchers: Vec<DeviceWatcher>,
 }
@@ -245,35 +288,118 @@ pub struct BluetoothWatch {
 impl BluetoothWatch {
     pub fn new(tx: EventSender) -> Result<Self> {
         let selectors = [
-            BluetoothDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected)?,
-            BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected)?,
+            BluetoothDevice::GetDeviceSelectorFromPairingState(true)?,
+            BluetoothLEDevice::GetDeviceSelectorFromPairingState(true)?,
         ];
+        let state = Arc::new(Mutex::new(BtWatchState::default()));
         let mut watchers = Vec::new();
         for sel in selectors {
-            let props: windows::Foundation::Collections::IIterable<HSTRING> = vec![HSTRING::from(BATTERY_KEY)].into();
+            let props: windows::Foundation::Collections::IIterable<HSTRING> =
+                vec![HSTRING::from(AEP_CONNECTED_KEY), HSTRING::from(AEP_ADDR_KEY), HSTRING::from(BATTERY_KEY)].into();
             let w = DeviceInformation::CreateWatcherAqsFilterAndAdditionalProperties(&sel, &props)?;
-            // Devices already connected at startup arrive before
-            // EnumerationCompleted; only later arrivals are "just connected".
             let ready = Arc::new(AtomicBool::new(false));
-            let r = ready.clone();
-            w.EnumerationCompleted(&TypedEventHandler::new(move |_, _| {
-                r.store(true, Ordering::Relaxed);
-                Ok(())
-            }))?;
-            let tx = tx.clone();
-            w.Added(&TypedEventHandler::new(move |_, info: windows::core::Ref<DeviceInformation>| {
-                if !ready.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                if let Some(info) = info.as_ref() {
+
+            {
+                let r = ready.clone();
+                w.EnumerationCompleted(&TypedEventHandler::new(move |_, _| {
+                    r.store(true, Ordering::Relaxed);
+                    Ok(())
+                }))?;
+            }
+            {
+                let r = ready.clone();
+                let st = state.clone();
+                let tx = tx.clone();
+                w.Added(&TypedEventHandler::new(move |_, info: windows::core::Ref<DeviceInformation>| {
+                    let Some(info) = info.as_ref() else { return Ok(()) };
+                    let Ok(id) = info.Id().map(|s| s.to_string_lossy()) else { return Ok(()) };
                     let name = info.Name().map(|n| n.to_string_lossy()).unwrap_or_default();
-                    let battery = read_battery(info);
-                    if !name.is_empty() {
-                        tx.send(AppEvent::BluetoothConnected { name, battery });
+                    if name.trim().is_empty() {
+                        return Ok(());
                     }
-                }
-                Ok(())
-            }))?;
+                    let props = info.Properties().ok();
+                    let connected = props.as_ref().and_then(|p| read_bool_prop(p, AEP_CONNECTED_KEY)).unwrap_or(false);
+                    let addr_hint = props
+                        .as_ref()
+                        .and_then(|p| read_string_prop(p, AEP_ADDR_KEY))
+                        .unwrap_or_else(|| id.clone());
+                    let winrt_bat = props.as_ref().and_then(|p| read_u8_prop(p, BATTERY_KEY));
+                    let should_send = {
+                        let mut guard = st.lock().unwrap();
+                        let now = Instant::now();
+                        guard.devices.insert(
+                            id,
+                            TrackedBt {
+                                name: name.clone(),
+                                addr_hint: addr_hint.clone(),
+                                connected,
+                                connected_at: connected.then_some(now),
+                            },
+                        );
+                        r.load(Ordering::Relaxed) && connected
+                    };
+                    if should_send {
+                        emit_bt_event(&st, &tx, &name, &addr_hint, true, winrt_bat);
+                    }
+                    Ok(())
+                }))?;
+            }
+            {
+                let r = ready.clone();
+                let st = state.clone();
+                let tx = tx.clone();
+                w.Updated(&TypedEventHandler::new(move |_, upd: windows::core::Ref<DeviceInformationUpdate>| {
+                    let Some(upd) = upd.as_ref() else { return Ok(()) };
+                    let Ok(id) = upd.Id().map(|s| s.to_string_lossy()) else { return Ok(()) };
+                    let props = upd.Properties().ok();
+                    let new_conn = props.as_ref().and_then(|p| read_bool_prop(p, AEP_CONNECTED_KEY));
+                    let winrt_bat = props.as_ref().and_then(|p| read_u8_prop(p, BATTERY_KEY));
+                    let transition = {
+                        let mut guard = st.lock().unwrap();
+                        let Some(dev) = guard.devices.get_mut(&id) else { return Ok(()) };
+                        let old_conn = dev.connected;
+                        let now = Instant::now();
+                        if let Some(c) = new_conn {
+                            dev.connected = c;
+                            dev.connected_at = c.then_some(now);
+                        }
+                        if !r.load(Ordering::Relaxed) {
+                            None
+                        } else if let Some(c) = new_conn && c != old_conn {
+                            Some((dev.name.clone(), dev.addr_hint.clone(), c))
+                        } else if dev.connected
+                            && winrt_bat.is_some()
+                            && dev.connected_at.is_some_and(|t| now.duration_since(t) < Duration::from_secs(5))
+                        {
+                            Some((dev.name.clone(), dev.addr_hint.clone(), true))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((name, addr_hint, connected)) = transition {
+                        emit_bt_event(&st, &tx, &name, &addr_hint, connected, winrt_bat);
+                    }
+                    Ok(())
+                }))?;
+            }
+            {
+                let r = ready.clone();
+                let st = state.clone();
+                let tx = tx.clone();
+                w.Removed(&TypedEventHandler::new(move |_, upd: windows::core::Ref<DeviceInformationUpdate>| {
+                    let Some(upd) = upd.as_ref() else { return Ok(()) };
+                    let Ok(id) = upd.Id().map(|s| s.to_string_lossy()) else { return Ok(()) };
+                    let removed = st.lock().unwrap().devices.remove(&id);
+                    if r.load(Ordering::Relaxed)
+                        && let Some(dev) = removed
+                        && dev.connected
+                    {
+                        emit_bt_event(&st, &tx, &dev.name, &dev.addr_hint, false, None);
+                    }
+                    Ok(())
+                }))?;
+            }
+
             w.Start()?;
             watchers.push(w);
         }
@@ -281,10 +407,54 @@ impl BluetoothWatch {
     }
 }
 
-fn read_battery(info: &DeviceInformation) -> Option<u8> {
-    let v: IInspectable = info.Properties().ok()?.Lookup(&HSTRING::from(BATTERY_KEY)).ok()?;
+fn emit_bt_event(
+    state: &Arc<Mutex<BtWatchState>>,
+    tx: &EventSender,
+    name: &str,
+    addr_hint: &str,
+    connected: bool,
+    winrt_bat: Option<u8>,
+) {
+    let (kind, pnp_bat) = crate::controls::bluetooth::device_info_hint(Some(addr_hint), name);
+    let battery = if connected { winrt_bat.or(pnp_bat) } else { None };
+    let key = bt_dedup_key(name);
+    let now = Instant::now();
+    if !state.lock().unwrap().should_emit(&key, connected, battery.is_some(), now) {
+        return;
+    }
+    tx.send(AppEvent::Bluetooth { name: name.to_string(), connected, battery, kind });
+    if connected && battery.is_none() {
+        let st = state.clone();
+        let tx = tx.clone();
+        let name = name.to_string();
+        let addr_hint = addr_hint.to_string();
+        std::thread::spawn(move || {
+            std::thread::sleep(BT_BATTERY_RETRY_DELAY);
+            let (kind, late_bat) = crate::controls::bluetooth::device_info_hint(Some(&addr_hint), &name);
+            let Some(pct) = late_bat else { return };
+            if st.lock().unwrap().should_emit(&bt_dedup_key(&name), true, true, Instant::now()) {
+                tx.send(AppEvent::Bluetooth { name, connected: true, battery: Some(pct), kind });
+            }
+        });
+    }
+}
+
+fn read_u8_prop(props: &IMapView<HSTRING, IInspectable>, key: &str) -> Option<u8> {
+    let v: IInspectable = props.Lookup(&HSTRING::from(key)).ok()?;
     let r: IReference<u8> = v.cast().ok()?;
+    r.Value().ok().filter(|&b| b <= 100)
+}
+
+fn read_bool_prop(props: &IMapView<HSTRING, IInspectable>, key: &str) -> Option<bool> {
+    let v: IInspectable = props.Lookup(&HSTRING::from(key)).ok()?;
+    let r: IReference<bool> = v.cast().ok()?;
     r.Value().ok()
+}
+
+fn read_string_prop(props: &IMapView<HSTRING, IInspectable>, key: &str) -> Option<String> {
+    let v: IInspectable = props.Lookup(&HSTRING::from(key)).ok()?;
+    let r: IReference<HSTRING> = v.cast().ok()?;
+    r.Value().ok().map(|s| s.to_string_lossy()).filter(|s| !s.is_empty())
 }
 
 impl Drop for BluetoothWatch {
@@ -292,5 +462,26 @@ impl Drop for BluetoothWatch {
         for w in &self.watchers {
             let _ = w.Stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedup_coalesces_dual_mode_and_allows_late_battery_fill() {
+        let mut st = BtWatchState::default();
+        let t0 = Instant::now();
+        let key = bt_dedup_key("LE_WH-1000XM4");
+        assert_eq!(key, "wh-1000xm4");
+        assert!(st.should_emit(&key, true, false, t0));
+        // Duplicate connect without battery within window is suppressed.
+        assert!(!st.should_emit(&key, true, false, t0 + Duration::from_millis(200)));
+        // Late battery arrival is allowed once.
+        assert!(st.should_emit(&key, true, true, t0 + Duration::from_millis(700)));
+        assert!(!st.should_emit(&key, true, true, t0 + Duration::from_millis(900)));
+        // Opposite transition (disconnect) is always emitted immediately.
+        assert!(st.should_emit(&key, false, false, t0 + Duration::from_millis(1000)));
     }
 }

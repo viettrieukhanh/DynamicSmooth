@@ -10,24 +10,26 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
-use super::audio::{Audio, Output, set_default_output};
+use super::audio::{AppVolume, Audio, Output, set_default_output};
 use super::display::Display;
 use super::radios::{Kind, Radios};
 use super::access::{self, AccessItem, AccessState};
 use super::bluetooth::{self, BtDevice};
 use super::project::{self, ProjectMode};
 use super::wifi::{LOCATION_OFF, NEEDS_PASSWORD, Wifi, WifiNet};
+use super::system::ProcReader;
 use super::{network, nightlight, radios, system};
 use crate::events::{AppEvent, EventSender};
 use crate::log;
 use crate::support::Support;
-use crate::taskmgr::sys::ProcReader;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ControlAction {
     Volume(f32),
     SpeakerMute(bool),
     OutputDevice(String),
+    AppVolume(u32, f32),
+    AppMute(u32, bool),
     MicMute(bool),
     Brightness(f32),
     Wifi(bool),
@@ -60,6 +62,7 @@ pub enum DetailKind {
     Accessibility,
     Project,
     Cast,
+    Mixer,
 }
 
 /// Everything the tab shows. `None` means the PC doesn't have that control.
@@ -67,11 +70,15 @@ pub enum DetailKind {
 pub struct ControlsState {
     pub volume: Option<(f32, bool)>,
     pub outputs: Vec<Output>,
+    pub app_volumes: Vec<AppVolume>,
     pub mic_muted: Option<bool>,
     pub brightness: Option<f32>,
     pub wifi: Option<bool>,
     pub wifi_name: Option<String>,
+    /// Active connection (LAN, Wi-Fi, cellular, or offline) and its name.
+    pub network: network::NetworkStatus,
     pub bluetooth: Option<bool>,
+    pub bt_label: Option<String>,
     pub airplane: Option<bool>,
     pub energy_saver: Option<bool>,
     pub live_captions: bool,
@@ -80,6 +87,7 @@ pub struct ControlsState {
     pub nearby: Option<bool>,
     /// (percent, charging); None on a PC without a battery.
     pub battery: Option<(u8, bool)>,
+    pub extra_batteries: Vec<system::ExtraBattery>,
     /// The open list's rows (empty while no list is open).
     pub networks: Vec<WifiNet>,
     pub bt_devices: Vec<BtDevice>,
@@ -111,6 +119,12 @@ pub fn coalesce(actions: Vec<ControlAction>) -> Vec<ControlAction> {
         );
         if matches!(a, A::Volume(_) | A::Brightness(_)) {
             out.retain(|b| !same(b));
+        } else if let A::AppVolume(pid, _) = a {
+            out.retain(|b| !matches!(b, A::AppVolume(p, _) if *p == pid));
+        } else if let A::AppMute(pid, _) = a {
+            if matches!(out.last(), Some(A::AppMute(p, _)) if *p == pid) {
+                out.pop();
+            }
         } else if switch && out.last().is_some_and(same) {
             // Only neighbours: Wi-Fi before airplane mode isn't Wi-Fi after it.
             out.pop();
@@ -185,6 +199,7 @@ struct Devices {
     last_scan: Option<Instant>,
     networks: Vec<WifiNet>,
     bt: Vec<BtDevice>,
+    app_volumes: Vec<AppVolume>,
     access: AccessState,
     project: Option<ProjectMode>,
     cast: Vec<String>,
@@ -211,6 +226,9 @@ impl Devices {
         match self.detail {
             Some(DetailKind::Accessibility) => self.access = access::read(&mut self.procs),
             Some(DetailKind::Project) => self.project = project::current(),
+            Some(DetailKind::Mixer) => {
+                self.app_volumes = self.audio.as_ref().map(|a| a.list_app_volumes()).unwrap_or_default();
+            }
             Some(kind) => {
                 if let Some(list) = self.ask(kind, force) {
                     self.take(list);
@@ -273,7 +291,7 @@ impl Devices {
                 List::Bluetooth(bluetooth::devices())
             })),
             DetailKind::Cast => Some(Box::new(|| List::Cast(network::cast_targets()))),
-            DetailKind::Accessibility | DetailKind::Project => None,
+            DetailKind::Accessibility | DetailKind::Project | DetailKind::Mixer => None,
         }
     }
 
@@ -333,6 +351,7 @@ fn run(tx: &EventSender, rx: &Receiver<ControlAction>) {
         last_scan: None,
         networks: Vec::new(),
         bt: Vec::new(),
+        app_volumes: Vec::new(),
         access: AccessState::default(),
         project: None,
         cast: Vec::new(),
@@ -382,6 +401,8 @@ fn apply(d: &mut Devices, a: &ControlAction) -> Result<(), String> {
     match a {
         ControlAction::Volume(v) => win(audio()?.set_volume(*v)),
         ControlAction::SpeakerMute(m) => win(audio()?.set_speaker_mute(*m)),
+        ControlAction::AppVolume(pid, v) => win(audio()?.set_app_volume(*pid, *v)),
+        ControlAction::AppMute(pid, m) => win(audio()?.set_app_mute(*pid, *m)),
         ControlAction::MicMute(m) => win(audio()?.set_mic_mute(*m)),
         ControlAction::OutputDevice(id) => match set_default_output(id) {
             Support::Available(()) => Ok(()),
@@ -503,11 +524,14 @@ fn read(d: &mut Devices, answered: u64, error: Option<String>) -> ControlsState 
     ControlsState {
         volume: d.audio.as_ref().and_then(|a| a.volume()),
         outputs: d.audio.as_ref().map(|a| a.list_outputs()).unwrap_or_default(),
+        app_volumes: if d.detail == Some(DetailKind::Mixer) { d.app_volumes.clone() } else { Vec::new() },
         mic_muted: d.audio.as_ref().and_then(|a| a.mic_muted()),
         brightness: d.brightness,
         wifi,
         wifi_name: wifi.filter(|on| *on).and_then(|_| network::wifi_name()),
+        network: network::status(),
         bluetooth,
+        bt_label: bluetooth.filter(|on| *on).and_then(|_| bluetooth::connected_battery_label()),
         airplane: radios::airplane(),
         energy_saver: system::energy_saver(),
         live_captions: system::live_captions(&mut d.procs),
@@ -515,6 +539,7 @@ fn read(d: &mut Devices, answered: u64, error: Option<String>) -> ControlsState 
         hotspot: network::hotspot(),
         nearby: system::nearby(),
         battery: system::battery(),
+        extra_batteries: system::extra_batteries(),
         networks: d.networks.clone(),
         bt_devices: d.bt.clone(),
         access: d.access.clone(),
@@ -672,5 +697,18 @@ mod tests {
         };
         assert_eq!(until("Bluetooth", false, slow), Ok(()));
         assert_eq!(asked.get(), 3);
+    }
+
+    #[test]
+    fn app_volume_coalesces_per_pid() {
+        use ControlAction as A;
+        let got = coalesce(vec![
+            A::AppVolume(10, 0.2),
+            A::AppVolume(20, 0.5),
+            A::AppVolume(10, 0.8),
+            A::AppMute(10, true),
+            A::AppMute(10, false),
+        ]);
+        assert_eq!(got, [A::AppVolume(20, 0.5), A::AppVolume(10, 0.8), A::AppMute(10, false)]);
     }
 }

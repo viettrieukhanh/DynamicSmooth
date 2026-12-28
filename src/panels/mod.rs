@@ -13,16 +13,10 @@ use crate::ui::painter::Painter;
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum PanelId {
     Music,
-    Ai,
-    Calendar,
+    Agent,
     Notes,
-    Widgets,
-    Wallpapers,
-    Search,
     Tools,
     Shelf,
-    TaskMgr,
-    ScreenTime,
     Clipboard,
     Notifications,
     Controls,
@@ -32,16 +26,10 @@ impl PanelId {
     pub fn config_name(self) -> &'static str {
         match self {
             PanelId::Music => "music",
-            PanelId::Ai => "ai",
-            PanelId::Calendar => "calendar",
+            PanelId::Agent => "agent",
             PanelId::Notes => "notes",
-            PanelId::Widgets => "widgets",
-            PanelId::Wallpapers => "wallpapers",
-            PanelId::Search => "search",
             PanelId::Tools => "tools",
             PanelId::Shelf => "shelf",
-            PanelId::TaskMgr => "taskmgr",
-            PanelId::ScreenTime => "screentime",
             PanelId::Clipboard => "clipboard",
             PanelId::Notifications => "notifications",
             PanelId::Controls => "controls",
@@ -51,16 +39,10 @@ impl PanelId {
     pub fn from_config_name(s: &str) -> Option<PanelId> {
         match s.to_ascii_lowercase().as_str() {
             "music" => Some(PanelId::Music),
-            "ai" => Some(PanelId::Ai),
-            "calendar" => Some(PanelId::Calendar),
+            "agent" => Some(PanelId::Agent),
             "notes" => Some(PanelId::Notes),
-            "widgets" => Some(PanelId::Widgets),
-            "wallpapers" => Some(PanelId::Wallpapers),
-            "search" => Some(PanelId::Search),
             "tools" => Some(PanelId::Tools),
             "shelf" => Some(PanelId::Shelf),
-            "taskmgr" => Some(PanelId::TaskMgr),
-            "screentime" => Some(PanelId::ScreenTime),
             "clipboard" => Some(PanelId::Clipboard),
             "notifications" => Some(PanelId::Notifications),
             "controls" => Some(PanelId::Controls),
@@ -70,20 +52,14 @@ impl PanelId {
 
     pub fn title(self) -> &'static str {
         match self {
-            PanelId::Music => "Music",
-            PanelId::Ai => "AI",
-            PanelId::Calendar => "Calendar",
-            PanelId::Notes => "Notes",
-            PanelId::Widgets => "Widgets",
-            PanelId::Wallpapers => "Wallpapers",
-            PanelId::Search => "Search",
-            PanelId::Tools => "Tools",
-            PanelId::Shelf => "File shelf",
-            PanelId::TaskMgr => "Task Manager",
-            PanelId::ScreenTime => "Screen time",
-            PanelId::Clipboard => "Clipboard",
-            PanelId::Notifications => "Notifications",
-            PanelId::Controls => "Quick Controls",
+            PanelId::Music => "Nhạc",
+            PanelId::Agent => "Agent",
+            PanelId::Notes => "Ghi chú",
+            PanelId::Tools => "Công cụ",
+            PanelId::Shelf => "Kệ tệp",
+            PanelId::Clipboard => "Bảng nhớ tạm",
+            PanelId::Notifications => "Thông báo",
+            PanelId::Controls => "Điều khiển nhanh",
         }
     }
 
@@ -91,16 +67,10 @@ impl PanelId {
     pub fn glyph(self) -> char {
         match self {
             PanelId::Music => '\u{E8D6}',
-            PanelId::Ai => '\u{E99A}',
-            PanelId::Calendar => '\u{E787}',
+            PanelId::Agent => '\u{E99A}',
             PanelId::Notes => '\u{E70B}',
-            PanelId::Widgets => '\u{ECA5}',
-            PanelId::Wallpapers => '\u{E91B}',
-            PanelId::Search => '\u{E721}',
             PanelId::Tools => '\u{E90F}',
             PanelId::Shelf => '\u{E7B8}',
-            PanelId::TaskMgr => '\u{E9D9}',
-            PanelId::ScreenTime => '\u{E823}',
             PanelId::Clipboard => '\u{E77F}',
             PanelId::Notifications => '\u{EA8F}',
             PanelId::Controls => '\u{E713}',
@@ -154,6 +124,30 @@ pub trait Panel {
     fn on_char(&mut self, _c: char, _ctx: &mut Ctx) -> bool {
         false
     }
+    /// In-progress IME composition text while typing (e.g. Vietnamese Telex).
+    fn on_ime_comp(&mut self, _s: &str, _ctx: &mut Ctx) -> bool {
+        false
+    }
+    /// Committed IME composition text.
+    fn on_ime_commit(&mut self, _s: &str, _ctx: &mut Ctx) -> bool {
+        false
+    }
+    /// Caret position in island DIPs for anchoring the OS IME candidate popup.
+    fn ime_pos(&self) -> Option<(f32, f32)> {
+        None
+    }
+    /// Current `(text, sel_start_byte, sel_end_byte)` when an input field is focused.
+    fn edit_state(&self) -> Option<(&str, usize, usize)> {
+        None
+    }
+    /// Keeps Win32 keyboard activation on the overlay even when `edit_state()` bypasses `EditProxy`.
+    fn keep_activatable(&self) -> bool {
+        false
+    }
+    /// Applies updated text and selection synced back from the Win32 `EDIT` proxy.
+    fn sync_edit(&mut self, _text: &str, _start: usize, _end: usize, _ctx: &mut Ctx) -> bool {
+        false
+    }
     /// A key that types nothing (arrows) while the panel has the keyboard.
     fn on_key(&mut self, _key: VIRTUAL_KEY, _ctx: &mut Ctx) -> bool {
         false
@@ -176,6 +170,12 @@ pub trait Panel {
     }
     /// The island was shown or hidden (fullscreen app, paused).
     fn on_visibility(&mut self, _visible: bool) {}
+    /// Opens the panel's Bluetooth device view directly (when triggered by a Bluetooth popup).
+    fn open_bluetooth(&mut self) -> bool {
+        false
+    }
+    /// Sets the previous foreground window for safe paste-back after hotkey open.
+    fn set_paste_target(&mut self, _hwnd: isize) {}
     /// Popups the panel wants shown (new notifications).
     fn take_popups(&mut self) -> Vec<crate::popups::PopupKind> {
         Vec::new()

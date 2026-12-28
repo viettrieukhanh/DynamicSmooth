@@ -54,9 +54,9 @@ pub fn ssid_text(len: u32, raw: &[u8; 32]) -> String {
 }
 
 /// The error `connect` gives when Windows has no saved password for it.
-pub const NEEDS_PASSWORD: &str = "Needs a password: opening Windows' Wi-Fi list";
+pub const NEEDS_PASSWORD: &str = "Cần mật khẩu: đang mở danh sách Wi-Fi của Windows";
 /// Windows hides nearby networks from apps while location is off.
-pub const LOCATION_OFF: &str = "Turn on location for desktop apps to see networks";
+pub const LOCATION_OFF: &str = "Hãy bật vị trí cho ứng dụng máy tính để quét mạng";
 
 const CLIENT_VERSION: u32 = 2;
 

@@ -231,7 +231,7 @@ pub fn cannot(what: &str, e: impl std::fmt::Display) -> String {
     what.to_string()
 }
 
-const UNREADABLE: &str = "Windows can't read that picture";
+const UNREADABLE: &str = "Windows không đọc được ảnh này";
 
 /// The picture upright, at full size.
 fn read(wic: &windows::Win32::Graphics::Imaging::IWICImagingFactory, file: &str) -> Result<(u32, u32, Vec<u8>), String> {
@@ -240,7 +240,7 @@ fn read(wic: &windows::Win32::Graphics::Imaging::IWICImagingFactory, file: &str)
 
 /// A picture file's new bytes.
 fn picture_bytes(files: &[String], to: To, stop: &AtomicBool, progress: &dyn Fn(f32)) -> Result<Vec<u8>, String> {
-    let wic = picture::factory().map_err(|e| cannot("Windows' picture support is missing", e))?;
+    let wic = picture::factory().map_err(|e| cannot("Thiếu thành phần xử lý ảnh của Windows", e))?;
     let format = match to {
         To::Jpg | To::Pdf => picture::Format::Jpeg,
         To::Bmp => picture::Format::Bmp,
@@ -249,7 +249,7 @@ fn picture_bytes(files: &[String], to: To, stop: &AtomicBool, progress: &dyn Fn(
     };
     let encode = |file: &String| -> Result<Page, String> {
         let (w, h, px) = read(&wic, file)?;
-        let jpeg = picture::encode(&wic, w, h, &px, format).map_err(|e| cannot("That picture couldn't be written", e))?;
+        let jpeg = picture::encode(&wic, w, h, &px, format).map_err(|e| cannot("Không thể ghi tệp ảnh", e))?;
         Ok(Page { jpeg, size: (w, h) })
     };
     if to != To::Pdf {
@@ -325,13 +325,13 @@ fn place(made: &[Made], dir: &Path, stem: &str, ending: &str, stop: &AtomicBool)
 /// One new file from `files` (several pictures become one PDF).
 fn make(files: &[String], kind: Kind, to: To, stop: &AtomicBool, progress: &(dyn Fn(f32) + Sync)) -> Result<String, String> {
     let first = Path::new(&files[0]);
-    let (dir, stem) = first.parent().zip(first.file_stem()).ok_or("That file has no name")?;
+    let (dir, stem) = first.parent().zip(first.file_stem()).ok_or("Tệp không có tên")?;
     let stem = stem.to_string_lossy();
     if kind.is_document() {
-        let work = WorkDir::new().map_err(|e| cannot("There is no room to work in", e))?;
+        let work = WorkDir::new().map_err(|e| cannot("Không đủ không gian tạm để xử lý", e))?;
         let made = documents::make(first, kind, to, &work, stop, progress)?;
         if stop.load(Ordering::Relaxed) || made.is_empty() {
-            return Err(if made.is_empty() { "Nothing came out of that file".into() } else { String::new() });
+            return Err(if made.is_empty() { "Không tạo được tệp đầu ra".into() } else { String::new() });
         }
         let placed = place(&made, dir, &stem, to.ending(), stop).map(|p| p.to_string_lossy().into_owned());
         return placed.map_err(|e| if e.kind() == ErrorKind::Interrupted { String::new() } else { cannot(NO_ROOM, e) });

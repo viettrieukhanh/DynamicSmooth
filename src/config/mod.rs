@@ -13,7 +13,6 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Deserializer};
 
-use crate::wallpaper::sources::Section;
 use crate::window::hotkeys::Hotkey;
 
 /// An RGBA colour, written in the config as `"#RRGGBB"` or `"#RRGGBBAA"`.
@@ -75,12 +74,14 @@ pub enum Idle {
     Pill,
 }
 
-/// What the collapsed island does when a maximized window is under it.
+/// What the collapsed island does when an app window overlaps or sits maximized under it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Dodge {
-    /// Shrink to a thin line at the top edge; grows back on hover.
+    /// Hide the resting island completely until windows uncover it.
     #[default]
+    Hide,
+    /// Shrink to a thin line at the top edge.
     Slim,
     /// Stay as the normal pill.
     Off,
@@ -96,25 +97,24 @@ pub enum Backdrop {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
-pub enum SortBy {
+pub enum MotionStyle {
     #[default]
-    Cpu,
-    Memory,
+    Springy,
+    Calm,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct General {
     pub start_with_windows: bool,
-    /// Look for new versions on GitHub.
-    pub updates: bool,
     pub follow: FollowMode,
     pub fixed_monitor: Option<String>,
+    pub motion: MotionStyle,
 }
 
 impl Default for General {
     fn default() -> Self {
-        Self { start_with_windows: true, updates: true, follow: FollowMode::Follow, fixed_monitor: None }
+        Self { start_with_windows: true, follow: FollowMode::Follow, fixed_monitor: None, motion: MotionStyle::Springy }
     }
 }
 
@@ -155,7 +155,7 @@ impl Default for IslandCfg {
             collapse_delay_ms: 350,
             hover_delay_ms: 250,
             hide_in_fullscreen: true,
-            dodge: Dodge::Slim,
+            dodge: Dodge::Hide,
             idle: Idle::Clock,
             slim_w: 120.0,
             slim_h: 6.0,
@@ -173,7 +173,7 @@ pub struct Theme {
     pub accent: Rgba,
 }
 
-const ACCENT: Rgba = Rgba(0x2B, 0xE4, 0xEA, 0xFF);
+const ACCENT: Rgba = Rgba(0x5A, 0xC8, 0xFA, 0xFF);
 const WHITE: Rgba = Rgba(0xFF, 0xFF, 0xFF, 0xFF);
 const WHITE_DIM: Rgba = Rgba(0xFF, 0xFF, 0xFF, 0x99);
 const INK: Rgba = Rgba(0x1C, 0x1C, 0x1E, 0xFF);
@@ -184,7 +184,7 @@ impl Default for Theme {
     fn default() -> Self {
         Self {
             backdrop: Backdrop::Glass,
-            tint: Rgba(0x1C, 0x1C, 0x1E, 0x80),
+            tint: Rgba(0x16, 0x18, 0x1E, 0x8E),
             text: WHITE,
             subtext: WHITE_DIM,
             accent: ACCENT,
@@ -193,15 +193,15 @@ impl Default for Theme {
 }
 
 /// Every tab, in the usual order.
-pub const PANELS: [&str; 14] = [
-    "music", "search", "ai", "calendar", "notes", "widgets", "wallpapers", "tools", "shelf", "taskmgr", "screentime", "clipboard", "notifications", "controls",
+pub const PANELS: [&str; 8] = [
+    "music", "agent", "notes", "tools", "shelf", "clipboard", "notifications", "controls",
 ];
 
 /// Which tabs there were when `panels` was written.
-pub const PANELS_VERSION: u32 = 1;
+pub const PANELS_VERSION: u32 = 2;
 
 /// Tabs that came later, and with which version.
-const LATER_PANELS: [(&str, u32); 3] = [("notes", 1), ("shelf", 1), ("screentime", 1)];
+const LATER_PANELS: [(&str, u32); 3] = [("notes", 1), ("shelf", 1), ("agent", 2)];
 
 /// `list` with the tab `name` after the one it usually comes after (or the
 /// next one before that which is there).
@@ -244,10 +244,10 @@ fn builtin_themes() -> [(&'static str, Theme); 10] {
             "light",
             Theme {
                 backdrop: Backdrop::Glass,
-                tint: Rgba(0xF2, 0xF2, 0xF7, 0xB3),
+                tint: Rgba(0xF5, 0xF7, 0xFA, 0xBA),
                 text: INK,
                 subtext: INK_DIM,
-                accent: ACCENT,
+                accent: Rgba(0x00, 0x7A, 0xFF, 0xFF),
             },
         ),
         ("ocean", glass((0x0B, 0x25, 0x3B), Rgba(0x66, 0xCC, 0xFF, 0xFF))),
@@ -279,23 +279,8 @@ impl Default for PopupsCfg {
 #[derive(Clone, Debug, PartialEq, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct MusicCfg {
-    /// Synced lyrics from LRCLIB. The only network feature; off by default.
-    pub lyrics: bool,
     /// The island takes on the music's colour while it plays.
     pub tint: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct CalendarCfg {
-    /// A note on the island shortly before a followed calendar's events.
-    pub notes: bool,
-}
-
-impl Default for CalendarCfg {
-    fn default() -> Self {
-        Self { notes: true }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -307,11 +292,19 @@ pub struct ClipboardCfg {
     pub capture_private: bool,
     /// Clicking a card also pastes it into the app you were typing in.
     pub paste_on_click: bool,
+    /// Global shortcut to open the Clipboard tab (`"ctrl+shift+v"`, `"win+v"`, `"alt+v"`, or `"off"`).
+    pub key: Hotkey,
 }
 
 impl Default for ClipboardCfg {
     fn default() -> Self {
-        Self { enabled: true, max_items: 200, capture_private: !crate::store::STORE, paste_on_click: true }
+        Self {
+            enabled: true,
+            max_items: 200,
+            capture_private: !crate::store::STORE,
+            paste_on_click: true,
+            key: Hotkey::parse("ctrl+shift+v").unwrap_or_default(),
+        }
     }
 }
 
@@ -400,9 +393,9 @@ pub enum BarApps {
 #[serde(rename_all = "lowercase")]
 pub enum BarShape {
     /// Hangs flush from the edge with curved shoulders, like the island's notch.
-    #[default]
     Notch,
-    /// A rounded pill floating `gap` away from the edge.
+    /// Floating glass islands separated from the edge by `gap`.
+    #[default]
     Island,
 }
 
@@ -434,6 +427,8 @@ pub struct TaskbarCfg {
     pub search: bool,
     /// The microphone's button; a click opens its settings.
     pub mic: bool,
+    /// The active network's button (LAN / Wi-Fi / Offline); a click opens Quick Controls.
+    pub network: bool,
     /// The time and date on the dock too (the notch shows them when idle).
     pub clock: bool,
     /// Dock thickness in DIPs (32..=72): its height, or its width on a side edge.
@@ -453,7 +448,7 @@ impl Default for TaskbarCfg {
             enabled: false,
             preview: false,
             monitors: BarMonitors::All,
-            shape: BarShape::Notch,
+            shape: BarShape::Island,
             edge: BarEdge::Auto,
             autohide: true,
             hide: BarHide::Maximized,
@@ -464,10 +459,11 @@ impl Default for TaskbarCfg {
             desktop: false,
             search: true,
             mic: true,
+            network: true,
             clock: false,
             height: 48.0,
-            gap: 8.0,
-            icons: 100.0,
+            gap: 10.0,
+            icons: 110.0,
             pinned: None,
         }
     }
@@ -498,63 +494,6 @@ impl TaskbarCfg {
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct TaskMgrCfg {
-    pub rows: usize,
-    pub sort: SortBy,
-}
-
-impl Default for TaskMgrCfg {
-    fn default() -> Self {
-        Self { rows: 8, sort: SortBy::Cpu }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum TempUnit {
-    /// As they do where the weather is.
-    #[default]
-    Auto,
-    Celsius,
-    Fahrenheit,
-}
-
-impl TempUnit {
-    pub fn name(self) -> &'static str {
-        match self {
-            TempUnit::Auto => "auto",
-            TempUnit::Celsius => "celsius",
-            TempUnit::Fahrenheit => "fahrenheit",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct WidgetsCfg {
-    /// The town whose weather to show; none is asked for while empty.
-    pub place: String,
-    pub units: TempUnit,
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct WallpapersCfg {
-    /// Put a new picture on the desktop every day by itself.
-    pub daily: bool,
-    /// The section of the Wallpapers tab it comes from.
-    pub from: Section,
-}
-
-impl WallpapersCfg {
-    /// Where a new picture comes from every day, if that is on.
-    pub fn section(&self) -> Option<Section> {
-        self.daily.then_some(self.from)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
 pub struct PreviewCfg {
     /// Space on a file in Explorer shows what is in it.
     pub enabled: bool,
@@ -563,19 +502,6 @@ pub struct PreviewCfg {
 impl Default for PreviewCfg {
     fn default() -> Self {
         Self { enabled: true }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct SearchCfg {
-    /// Opens the Search tab from any app.
-    pub key: Hotkey,
-}
-
-impl Default for SearchCfg {
-    fn default() -> Self {
-        Self { key: Hotkey::parse("alt+space").unwrap_or_default() }
     }
 }
 
@@ -596,6 +522,21 @@ impl Default for ScreenshotsCfg {
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct AgentCfg {
+    /// Extra local JSON files holding custom AI plan limits.
+    pub extra_quota_files: Vec<String>,
+    /// Show low-quota warning on the closed pill at or below this % (0 = off).
+    pub low_quota_warn_pct: u8,
+}
+
+impl Default for AgentCfg {
+    fn default() -> Self {
+        Self { extra_quota_files: Vec::new(), low_quota_warn_pct: 20 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub general: General,
     pub island: IslandCfg,
@@ -607,14 +548,10 @@ pub struct Config {
     pub panels_version: u32,
     pub popups: PopupsCfg,
     pub music: MusicCfg,
-    pub calendar: CalendarCfg,
     pub clipboard: ClipboardCfg,
     pub notifications: NotificationsCfg,
-    pub taskmgr: TaskMgrCfg,
+    pub agent: AgentCfg,
     pub taskbar: TaskbarCfg,
-    pub widgets: WidgetsCfg,
-    pub wallpapers: WallpapersCfg,
-    pub search: SearchCfg,
     pub preview: PreviewCfg,
     pub screenshots: ScreenshotsCfg,
 }
@@ -630,14 +567,10 @@ impl Default for Config {
             panels_version: 0,
             popups: PopupsCfg::default(),
             music: MusicCfg::default(),
-            calendar: CalendarCfg::default(),
             clipboard: ClipboardCfg::default(),
             notifications: NotificationsCfg::default(),
-            taskmgr: TaskMgrCfg::default(),
+            agent: AgentCfg::default(),
             taskbar: TaskbarCfg::default(),
-            widgets: WidgetsCfg::default(),
-            wallpapers: WallpapersCfg::default(),
-            search: SearchCfg::default(),
             preview: PreviewCfg::default(),
             screenshots: ScreenshotsCfg::default(),
         };
@@ -752,15 +685,15 @@ mod tests {
     #[test]
     fn an_island_dock_gap_defaults_to_8_and_is_clamped() {
         let island = TaskbarCfg { shape: BarShape::Island, ..TaskbarCfg::default() };
-        assert_eq!(island.gap_dip(), 8.0);
+        assert_eq!(island.gap_dip(), 10.0);
         assert_eq!(TaskbarCfg { gap: 99.0, ..island }.gap_dip(), 24.0);
     }
 
     #[test]
     fn the_dock_hangs_flush_from_its_edge_by_default() {
         let t = TaskbarCfg::default();
-        assert_eq!((t.shape, t.gap_dip()), (BarShape::Notch, 0.0));
-        assert_eq!(parse("[taskbar]\nshape = \"island\"\n").unwrap().taskbar.shape, BarShape::Island);
+        assert_eq!((t.shape, t.gap_dip()), (BarShape::Island, 10.0));
+        assert_eq!(parse("[taskbar]\nshape = \"notch\"\n").unwrap().taskbar.shape, BarShape::Notch);
     }
 
     #[test]
@@ -815,7 +748,7 @@ speed = \"quick\"
         let c = parse("").unwrap();
         assert_eq!(c.panels, PANELS);
         assert_eq!(c.theme, "glass");
-        assert!(!c.music.lyrics);
+        assert!(!c.music.tint);
         assert_eq!(c.clipboard.max_items, 200);
         assert_eq!(c.island.collapsed_w, 200.0);
         assert_eq!(c.island.shape, Shape::Hanging);
@@ -824,9 +757,10 @@ speed = \"quick\"
     #[test]
     fn new_tabs_join_an_older_list_once() {
         let panels = |text: &str| parse(text).unwrap().panels;
-        assert_eq!(panels("panels = [\"controls\", \"calendar\", \"clipboard\"]"), ["controls", "calendar", "notes", "shelf", "screentime", "clipboard"]);
-        assert_eq!(panels("panels = [\"music\", \"tools\"]"), ["music", "notes", "tools", "shelf", "screentime"]);
-        assert_eq!(panels("panels = [\"music\", \"tools\"]\npanels_version = 1"), ["music", "tools"]);
+        assert_eq!(panels("panels = [\"controls\", \"music\", \"clipboard\"]"), ["controls", "music", "agent", "notes", "shelf", "clipboard"]);
+        assert_eq!(panels("panels = [\"music\", \"tools\"]"), ["music", "agent", "notes", "tools", "shelf"]);
+        assert_eq!(panels("panels = [\"music\", \"tools\"]\npanels_version = 1"), ["music", "agent", "tools"]);
+        assert_eq!(panels("panels = [\"music\", \"tools\"]\npanels_version = 2"), ["music", "tools"]);
     }
 
     #[test]
@@ -864,13 +798,13 @@ speed = \"quick\"
     }
 
     #[test]
-    fn island_defaults_include_hover_dwell_and_slim_dodge() {
+    fn island_defaults_include_hover_dwell_and_hide_dodge() {
         let i = parse("").unwrap().island;
         assert_eq!(i.hover_delay_ms, 250);
-        assert_eq!(i.dodge, Dodge::Slim);
+        assert_eq!(i.dodge, Dodge::Hide);
         assert_eq!((i.slim_w, i.slim_h), (120.0, 6.0));
-        assert_eq!(parse("[island]
-dodge = \"off\"").unwrap().island.dodge, Dodge::Off);
+        assert_eq!(parse("[island]\ndodge = \"slim\"").unwrap().island.dodge, Dodge::Slim);
+        assert_eq!(parse("[island]\ndodge = \"off\"").unwrap().island.dodge, Dodge::Off);
     }
 
     #[test]

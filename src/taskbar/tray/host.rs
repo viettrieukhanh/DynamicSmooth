@@ -425,7 +425,7 @@ fn exe_of(hwnd: u32) -> String {
     if pid == 0 {
         return String::new();
     }
-    crate::taskmgr::sys::exe_path(pid).unwrap_or_default()
+    crate::controls::system::exe_path(pid).unwrap_or_default()
 }
 
 /// Sends a message on to Windows' taskbar and returns its answer (0 when

@@ -19,7 +19,7 @@
 </div>
 
 PixelPerch sits at the top of your screen as a small pill with the time. Point
-at it and it opens: music, search, clipboard history, notes, reminders, quick
+at it and it opens: music, clipboard history, notes, quick
 settings and more. If you like, it also replaces the taskbar with a glass dock.
 
 - **Light.** The download is about 2 MB. It usually takes 15 to 40 MB of memory
@@ -88,12 +88,11 @@ Settings. Every tab can be switched on or off there.
 
 | | |
 |---|---|
-| **Music**: whatever plays on your PC, with a seek bar, volume and, if you like, synced lyrics.<br>![Music](docs/pictures/music.png) | **Search** (Alt+Space): apps, settings and files. With nothing typed, the last 10 things you opened.<br>![Search](docs/pictures/search.png) |
+| **Music**: whatever plays on your PC, with a seek bar and volume.<br>![Music](docs/pictures/music.png) | **Notes**: write something down. It is saved by itself.<br>![Notes](docs/pictures/notes.png) |
 | **AI**: ChatGPT, Claude, Gemini and others, one click away in your browser.<br>![AI](docs/pictures/ai.png) | **Calendar**: the month, and reminders. Write "call mum 6pm", and the island tells you then.<br>![Calendar](docs/pictures/calendar.png) |
 | **Notes**: write something down. It is saved by itself.<br>![Notes](docs/pictures/notes.png) | **File shelf**: drop files on the island, go to another folder or app, and drag them out again.<br>![File shelf](docs/pictures/shelf.png) |
 | **Widgets**: weather, your drives and a timer.<br>![Widgets](docs/pictures/widgets.png) | **Wallpapers**: sections such as Calm, Nature and Space, cut to your screen. "Daily" brings a new one every day.<br>![Wallpapers](docs/pictures/wallpapers.png) |
-| **Tools**: screenshots, and files into other formats.<br>![Tools](docs/pictures/tools.png) | **Task Manager**: what your PC is doing, and an ✕ to end an app.<br>![Task Manager](docs/pictures/taskmgr.png) |
-| **Screen time**: how long you used each app, today and in the last 7 days.<br>![Screen time](docs/pictures/screentime.png) | **Clipboard**: what you copied, to paste, pin, search or drag out.<br>![Clipboard](docs/pictures/clipboard.png) |
+| **Tools**: screenshots, and files into other formats.<br>![Tools](docs/pictures/tools.png) | **Clipboard**: what you copied, to paste, pin, search or drag out.<br>![Clipboard](docs/pictures/clipboard.png) |
 | **Notifications**: the same ones as in Windows' notification centre.<br>![Notifications](docs/pictures/notifications.png) | **Quick Controls**: volume, brightness, Wi-Fi, Bluetooth, night light and more.<br>![Quick Controls](docs/pictures/controls.png) |
 
 **Popups**: volume, brightness, microphone, Caps Lock, Bluetooth devices,
@@ -108,13 +107,11 @@ takes its colour from your desktop picture and changes with it.
 
 | Key | What it does |
 |---|---|
-| Alt+Space | Search. Enter opens, Ctrl+Enter shows the file's folder, Esc closes |
 | Ctrl+Print Screen | Screenshot: drag over an area or click a window; Enter takes the whole screen, Esc nothing |
 | Space on a file in Explorer | Preview |
 | Win+1 to Win+9 | The dock's apps, while the dock is on |
 
-Search and screenshots can have other keys, or none, in Settings. Alt+Space
-normally opens a window's menu; that comes back when you pick another key.
+Screenshots can have other keys, or none, in Settings.
 
 ### Reminders
 
@@ -228,12 +225,7 @@ files is sent.
 
 | Service | When | What it gets |
 |---|---|---|
-| GitHub | only with the setup file's copy: every ten minutes, with "Look for updates" on | a request for the newest version |
-| Open-Meteo | in the Widgets tab, once you typed a place | that place |
-| Wallhaven, Picsum, Bing | in the Wallpapers tab, and once a day with "Daily" on | the section you look at |
-| LRCLIB | while music plays, with "Synced lyrics" on (off at first) | the song's title and artist |
-| Your calendar's service (Google Calendar, Outlook, Todoist) | every half hour, once you pasted its link in Settings, Calendar | a request for that calendar, by its link |
-| Google | only when you pick "Search the web for …" | the words you typed |
+| (None) | — | — |
 
 As with any website, these services see your internet address. The whole
 [privacy page](PRIVACY.md) is short, too.
@@ -249,8 +241,6 @@ the Store has a folder of its own, which **Settings, Data & about** opens.
 | Settings | `config.toml` |
 | Clipboard history (at most 200 items; pictures at most 200 MB) | `clipboard\` |
 | Screenshots, until you delete them | `screenshots\` |
-| Wallpapers you picked, and a copy of your own one | `wallpapers\` |
-| The last things opened from Search | `search.json` |
 | Notes | `notes.json` |
 | Reminders, until a week after their time | `reminders.json` |
 | The links of the calendars you follow, always encrypted (their events are not kept) | `calendars.json` |

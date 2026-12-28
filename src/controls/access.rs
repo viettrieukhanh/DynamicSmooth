@@ -9,8 +9,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use super::registry;
-use super::system::{self, VK_LWIN};
-use crate::taskmgr::sys::ProcReader;
+use super::system::{self, ProcReader, VK_LWIN};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AccessItem {

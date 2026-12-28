@@ -11,11 +11,11 @@ use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_NONE};
 use super::{Item, News, Shelf, look, same, with, without_moved};
 use crate::clipboard::dragout::{self, DragPayload};
 use crate::config::{Rgba, data_dir};
+use crate::controls::system::show_in_folder;
 use crate::events::{AppEvent, EventSender};
 use crate::layout::RectF;
 use crate::panels::{Ctx, Panel, PanelId};
 use crate::render::image::upload_pbgra;
-use crate::search::shell::show_in_folder;
 use crate::tools::panel::fitted;
 use crate::ui::hit::{Action, HitRegion};
 use crate::ui::painter::{Align, Painter, TextStyle};
@@ -139,7 +139,7 @@ impl ShelfPanel {
 
     fn take(&mut self, files: &[String]) {
         let (items, all) = with(&self.items, files);
-        self.trouble = (!all).then_some("The shelf is full");
+        self.trouble = (!all).then_some("Kệ tệp đã đầy");
         self.gone.retain(|g| !files.contains(g));
         self.set(items);
     }
@@ -178,9 +178,9 @@ impl ShelfPanel {
             p.round_rect(r, RADIUS, if on { faint(theme.accent, 0x3A) } else { faint(theme.text, 0x12) });
             sign(p, r, glyph, if on { theme.accent } else { theme.subtext }, title, detail);
         };
-        zone(keep, GLYPH_SHELF, "Keep on the shelf", "To drag out again anywhere", !for_tools);
+        zone(keep, GLYPH_SHELF, "Giữ trên kệ", "Để kéo thả sang nơi khác", !for_tools);
         if let Some(r) = to_tools {
-            zone(r, GLYPH_CONVERT, "Convert", "Into another format", for_tools);
+            zone(r, GLYPH_CONVERT, "Chuyển đổi", "Sang định dạng khác", for_tools);
         }
     }
 
@@ -201,13 +201,13 @@ impl ShelfPanel {
             hits.push(HitRegion { rect: b, action: Action::Shelf(a), drag: false });
             right = b.x - GAP;
         };
-        pill(p, None, "Clear", ShelfAction::Clear);
+        pill(p, None, "Xóa hết", ShelfAction::Clear);
         if self.items.len() > 1 {
-            pill(p, Some(GLYPH_ALL), "Drag all", ShelfAction::All);
+            pill(p, Some(GLYPH_ALL), "Kéo tất cả", ShelfAction::All);
         }
         self.draw_switch(p, RectF { w: right - r.x, ..r }, hits);
         right -= SWITCH_W + GAP;
-        let words = format!("{} on the shelf", self.items.len());
+        let words = format!("{} mục trên kệ", self.items.len());
         p.text(self.trouble.unwrap_or(&words), RectF { x: r.x + 2.0, w: right - r.x - 4.0, ..r }, &st);
     }
 
@@ -217,7 +217,7 @@ impl ShelfPanel {
         let whole = RectF { x: r.x + r.w - SWITCH_W, w: SWITCH_W, ..r };
         p.round_rect(whole, whole.h / 2.0, faint(theme.text, 0x12));
         let w = SWITCH_W / 2.0;
-        for (i, (label, moves)) in [("Copy", false), ("Move", true)].into_iter().enumerate() {
+        for (i, (label, moves)) in [("Chép", false), ("Chuyển", true)].into_iter().enumerate() {
             let half = RectF { x: whole.x + i as f32 * w, w, ..whole };
             let on = self.moves == moves;
             if on {
@@ -242,7 +242,7 @@ impl ShelfPanel {
             None => p.icon(GLYPH_FILE, place, 26.0, theme.subtext),
         }
         let st = TextStyle { size: 11.0, color: if gone { theme.subtext } else { theme.text }, align: Align::Center, ..TextStyle::default() };
-        let words = if gone { "Not there now".into() } else { i.name() };
+        let words = if gone { "Không còn ở đây".into() } else { i.name() };
         p.text(&words, RectF { x: r.x + 6.0, y: r.y + r.h - 24.0, w: r.w - 12.0, h: 18.0 }, &st);
         hits.push(HitRegion { rect: r, action: Action::Shelf(ShelfAction::Show(i.path.clone())), drag: false });
         let x = RectF { x: r.x + r.w - 21.0, y: r.y + 1.0, w: 20.0, h: 20.0 };
@@ -299,7 +299,7 @@ impl Panel for ShelfPanel {
         if self.items.is_empty() {
             let theme = p.theme.clone();
             p.round_rect(area, RADIUS, faint(theme.text, 0x0C));
-            sign(p, area, GLYPH_SHELF, theme.subtext, "Drop files here", "Then go to another folder or app and drag them out again");
+            sign(p, area, GLYPH_SHELF, theme.subtext, "Thả tệp vào đây", "Sau đó mở thư mục hoặc ứng dụng khác và kéo ra lại");
             return;
         }
         self.draw_head(p, RectF { h: HEAD, ..area }, hits);
@@ -326,7 +326,7 @@ impl Panel for ShelfPanel {
                 self.trouble = None;
                 self.save();
             }
-            ShelfAction::All => self.trouble = Some("Hold it down and drag"),
+            ShelfAction::All => self.trouble = Some("Giữ chuột và kéo ra"),
             ShelfAction::Clear => {
                 self.trouble = None;
                 self.set(Vec::new());

@@ -13,11 +13,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 /// What a key does; its number with Windows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Job {
-    Search = 1,
-    Screenshot = 2,
+    Screenshot = 1,
+    Clipboard = 2,
 }
 
-pub const JOBS: [Job; 2] = [Job::Search, Job::Screenshot];
+pub const JOBS: [Job; 2] = [Job::Screenshot, Job::Clipboard];
 
 impl Job {
     pub fn from_id(id: usize) -> Option<Job> {
@@ -108,7 +108,8 @@ impl Hotkeys {
     /// Registers `key` for `job` in place of its old one; false when
     /// another program has it.
     pub fn set(&mut self, hwnd: HWND, job: Job, key: Hotkey) -> bool {
-        let slot = &mut self.0[job as usize - 1];
+        let Some(idx) = JOBS.iter().position(|j| *j == job) else { return false };
+        let slot = &mut self.0[idx];
         if *slot == key {
             return true;
         }
@@ -181,6 +182,7 @@ mod tests {
     fn jobs_come_back_from_their_numbers() {
         for j in JOBS {
             assert_eq!(Job::from_id(j as usize), Some(j));
+            assert!(Hotkeys::default().set(HWND::default(), j, Hotkey::default()));
         }
         assert_eq!(Job::from_id(0), None);
     }

@@ -5,14 +5,16 @@
 //! clicks anywhere else go straight to the windows underneath.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, IDC_ARROW, LoadCursorW,
-    DestroyWindow, ENDSESSION_CLOSEAPP, MA_NOACTIVATE, PostQuitMessage, RegisterClassExW, SetWindowLongPtrW, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_MOUSEACTIVATE, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_EX_LAYERED, WS_EX_TRANSPARENT,
-    GWL_EXSTYLE, LWA_ALPHA, SetLayeredWindowAttributes,
+    DestroyWindow, ENDSESSION_CLOSEAPP, MA_ACTIVATE, MA_NOACTIVATE, PostQuitMessage, RegisterClassExW, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WM_CLOSE, WM_DESTROY,
+    WM_ENDSESSION, WM_MOUSEACTIVATE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_EX_LAYERED, WS_EX_TRANSPARENT, GWL_EXSTYLE, LWA_ALPHA, SetLayeredWindowAttributes,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -20,6 +22,11 @@ use crate::app::App;
 use crate::events::{WM_APP_EVENT, WM_APP_QUIT};
 
 pub const CLASS_NAME: PCWSTR = w!("PixelPerchOverlay");
+static ALLOW_CLICK_ACTIVATE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_allow_click_activate(allow: bool) {
+    ALLOW_CLICK_ACTIVATE.store(allow, Ordering::Relaxed);
+}
 
 thread_local! {
     /// True while `App::handle_message` runs. Modal loops (tray menu) can
@@ -101,7 +108,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             return LRESULT(0);
         }
         if msg == WM_MOUSEACTIVATE {
-            return LRESULT(MA_NOACTIVATE as isize);
+            if ALLOW_CLICK_ACTIVATE.load(Ordering::Relaxed) {
+                set_activatable(hwnd, true);
+                return LRESULT(MA_ACTIVATE as isize);
+            }
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let no_act = (ex & WS_EX_NOACTIVATE.0 as isize) != 0;
+            return LRESULT(if no_act { MA_NOACTIVATE } else { MA_ACTIVATE } as isize);
         }
 
         if msg == WM_APP_QUIT || is_being_closed(msg, wparam, lparam) {
@@ -143,17 +156,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
+fn set_ex_bit(hwnd: HWND, bit: isize, on: bool) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let new = if on { ex | bit } else { ex & !bit };
+        if new != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new);
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+    }
+}
+
 /// Lets mouse input pass through the window to whatever is underneath
 /// (closed island) or catches it again (open island).
 pub fn set_click_through(hwnd: HWND, on: bool) {
-    unsafe {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let t = WS_EX_TRANSPARENT.0 as isize;
-        let new = if on { ex | t } else { ex & !t };
-        if new != ex {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new);
-        }
-    }
+    set_ex_bit(hwnd, WS_EX_TRANSPARENT.0 as isize, on);
+}
+
+/// Allows or prevents window activation/IME focus (`WS_EX_NOACTIVATE`).
+/// Normally false so clicks do not steal focus; enabled only while a text
+/// field is focused so Windows IME and Vietnamese input tools work.
+pub fn set_activatable(hwnd: HWND, on: bool) {
+    set_ex_bit(hwnd, WS_EX_NOACTIVATE.0 as isize, !on);
 }
 
 #[cfg(test)]

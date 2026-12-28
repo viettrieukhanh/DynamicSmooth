@@ -1,21 +1,18 @@
 //! What the Settings window shows: pages of rows, each bound to one config
 //! key. Pure data plus the small maths the window needs.
 
-use crate::config::{Backdrop, BarApps, BarEdge, BarHide, BarMonitors, BarShape, BarSpeed, Config, Dodge, FollowMode, Idle, PANELS, Shape, SortBy, with_panel};
+use crate::config::{Backdrop, BarApps, BarEdge, BarHide, BarMonitors, BarShape, BarSpeed, Config, Dodge, FollowMode, Idle, MotionStyle, PANELS, Shape, with_panel};
 use crate::layout::OPEN_WIDTH_MIN;
 use crate::panels::PanelId;
 use crate::window::hotkeys::Hotkey;
 
 /// What to say about a tab besides its name.
-fn panel_words(id: PanelId) -> &'static str {
-    match id {
-        PanelId::ScreenTime => "Off: nothing is counted. It never leaves your PC.",
-        _ => "",
-    }
+fn panel_words(_id: PanelId) -> &'static str {
+    ""
 }
 
-const SEARCH_KEYS: &[(&str, &str)] = &[("alt+space", "Alt+Space"), ("ctrl+space", "Ctrl+Space"), ("off", "Off")];
-const SHOT_KEYS: &[(&str, &str)] = &[("ctrl+printscreen", "Ctrl+Print Screen"), ("ctrl+shift+s", "Ctrl+Shift+S"), ("off", "Off")];
+const SHOT_KEYS: &[(&str, &str)] = &[("ctrl+printscreen", "Ctrl+Print Screen"), ("ctrl+shift+s", "Ctrl+Shift+S"), ("off", "Tắt")];
+const CLIP_KEYS: &[(&str, &str)] = &[("ctrl+shift+v", "Ctrl+Shift+V"), ("alt+v", "Alt+V"), ("win+v", "Win+V"), ("off", "Tắt")];
 
 /// Which of `options` is in use; none when config.toml has other keys.
 fn chosen_key(options: &'static [(&'static str, &'static str)], key: Hotkey) -> &'static str {
@@ -34,10 +31,8 @@ pub enum Control {
     Muted,
     /// Data folder path and buttons.
     DataFolder,
-    /// The version, whether there is a newer one, and a button.
-    Updates,
-    /// Calendars followed by their link, and how to add one.
-    Calendars,
+    /// Project info and link.
+    About,
 }
 
 pub struct Row {
@@ -68,42 +63,45 @@ fn slider(table: &'static str, key: &'static str, min: f32, max: f32, step: f32,
 pub fn pages() -> Vec<Page> {
     vec![
         Page {
-            title: "General",
+            title: "Chung",
             glyph: '\u{E713}',
             rows: vec![
-                row("Start with Windows", "Open PixelPerch when you sign in", toggle("general", "start_with_windows", |c| c.general.start_with_windows)),
-                row("Look for updates", "On GitHub, every 10 minutes; they are installed when you say so", toggle("general", "updates", |c| c.general.updates)),
+                row("Khởi động cùng Windows", "Tự mở PixelPerch khi bạn đăng nhập", toggle("general", "start_with_windows", |c| c.general.start_with_windows)),
                 row(
-                    "Screen",
-                    "Which monitor shows the island",
+                    "Màn hình hiển thị",
+                    "Chọn màn hình hiện thanh nổi",
                     Control::Choice {
                         table: "general",
                         key: "follow",
-                        options: &[("follow", "Follow mouse"), ("primary", "Main screen")],
+                        options: &[("follow", "Theo chuột"), ("primary", "Màn hình chính")],
                         get: |c| match c.general.follow {
                             FollowMode::Primary => "primary",
                             _ => "follow",
                         },
                     },
                 ),
-                row("Hide in fullscreen", "Games and videos get the whole screen", toggle("island", "hide_in_fullscreen", |c| c.island.hide_in_fullscreen)),
+                row("Ẩn khi toàn màn hình", "Nhường toàn màn hình cho game và video", toggle("island", "hide_in_fullscreen", |c| c.island.hide_in_fullscreen)),
                 row(
-                    "Over maximised windows",
-                    "Shrink to a thin line so it never covers tabs",
+                    "Khi có cửa sổ chạm/đè",
+                    "Tự nhường chỗ để không che nút thu nhỏ, phóng to, đóng",
                     Control::Choice {
                         table: "island",
                         key: "dodge",
-                        options: &[("slim", "Thin line"), ("off", "Keep pill")],
-                        get: |c| if c.island.dodge == Dodge::Slim { "slim" } else { "off" },
+                        options: &[("hide", "Ẩn hẳn"), ("slim", "Đường mảnh"), ("off", "Giữ nguyên")],
+                        get: |c| match c.island.dodge {
+                            Dodge::Hide => "hide",
+                            Dodge::Slim => "slim",
+                            Dodge::Off => "off",
+                        },
                     },
                 ),
                 row(
-                    "When nothing is playing",
-                    "What the closed island shows",
+                    "Khi không phát nhạc",
+                    "Nội dung hiển thị lúc thanh nổi thu gọn",
                     Control::Choice {
                         table: "island",
                         key: "idle",
-                        options: &[("clock", "Clock"), ("line", "Thin line"), ("pill", "Empty pill")],
+                        options: &[("clock", "Đồng hồ"), ("line", "Đường mảnh"), ("pill", "Trống")],
                         get: |c| match c.island.idle {
                             Idle::Clock => "clock",
                             Idle::Line => "line",
@@ -114,66 +112,79 @@ pub fn pages() -> Vec<Page> {
             ],
         },
         Page {
-            title: "Appearance",
+            title: "Giao diện",
             glyph: '\u{E790}',
             rows: vec![
-                row("Theme", "Colours of the island", Control::Themes),
+                row("Chủ đề", "Màu sắc của thanh nổi", Control::Themes),
                 row(
-                    "Shape",
-                    "Hanging joins the top edge like a laptop notch",
+                    "Kiểu dáng",
+                    "Treo sát mép trên giống tai thỏ laptop hoặc nổi tách rời",
                     Control::Choice {
                         table: "island",
                         key: "shape",
-                        options: &[("hanging", "Hanging"), ("floating", "Floating")],
+                        options: &[("hanging", "Treo mép"), ("floating", "Nổi")],
                         get: |c| if c.island.shape == Shape::Hanging { "hanging" } else { "floating" },
                     },
                 ),
-                row("Closed width", "", slider("island", "collapsed_w", 140.0, 320.0, 2.0, "", |c| c.island.collapsed_w)),
-                row("Closed height", "", slider("island", "collapsed_h", 26.0, 44.0, 1.0, "", |c| c.island.collapsed_h)),
-                row("Open width", "", slider("island", "expanded_w", OPEN_WIDTH_MIN, 800.0, 10.0, "", |c| c.island.expanded_w)),
-                row("Open height", "", slider("island", "expanded_h", 200.0, 400.0, 10.0, "", |c| c.island.expanded_h)),
-                row("Closed corners", "", slider("island", "radius_collapsed", 4.0, 22.0, 1.0, "", |c| c.island.radius_collapsed)),
-                row("Open corners", "", slider("island", "radius_expanded", 12.0, 40.0, 1.0, "", |c| c.island.radius_expanded)),
-                row("Gap from top", "Floating shape only", slider("island", "top_offset", 0.0, 24.0, 1.0, "", |c| c.island.top_offset)),
+                row(
+                    "Hiệu ứng",
+                    "Độ nảy của thanh nổi và Dock",
+                    Control::Choice {
+                        table: "general",
+                        key: "motion",
+                        options: &[("springy", "Nảy"), ("calm", "Êm")],
+                        get: |c| match c.general.motion {
+                            MotionStyle::Calm => "calm",
+                            MotionStyle::Springy => "springy",
+                        },
+                    },
+                ),
+                row("Rộng khi thu gọn", "", slider("island", "collapsed_w", 140.0, 320.0, 2.0, "", |c| c.island.collapsed_w)),
+                row("Cao khi thu gọn", "", slider("island", "collapsed_h", 26.0, 44.0, 1.0, "", |c| c.island.collapsed_h)),
+                row("Rộng khi mở rộng", "", slider("island", "expanded_w", OPEN_WIDTH_MIN, 800.0, 10.0, "", |c| c.island.expanded_w)),
+                row("Cao khi mở rộng", "", slider("island", "expanded_h", 200.0, 400.0, 10.0, "", |c| c.island.expanded_h)),
+                row("Bo góc thu gọn", "", slider("island", "radius_collapsed", 4.0, 22.0, 1.0, "", |c| c.island.radius_collapsed)),
+                row("Bo góc mở rộng", "", slider("island", "radius_expanded", 12.0, 40.0, 1.0, "", |c| c.island.radius_expanded)),
+                row("Khoảng cách mép trên", "Chỉ áp dụng cho kiểu nổi", slider("island", "top_offset", 0.0, 24.0, 1.0, "", |c| c.island.top_offset)),
             ],
         },
         Page {
-            title: "Behaviour",
+            title: "Hành vi",
             glyph: '\u{E916}',
             rows: vec![
-                row("Open after hovering", "How long the pointer rests before it opens", slider("island", "hover_delay_ms", 0.0, 1000.0, 50.0, " ms", |c| c.island.hover_delay_ms as f32)),
-                row("Close after leaving", "", slider("island", "collapse_delay_ms", 100.0, 1500.0, 50.0, " ms", |c| c.island.collapse_delay_ms as f32)),
-                row("Popup time", "How long volume, caps lock… popups stay", slider("popups", "duration_ms", 800.0, 5000.0, 100.0, " ms", |c| c.popups.duration_ms as f32)),
+                row("Độ trễ mở khi rê chuột", "Thời gian giữ chuột trước khi mở rộng", slider("island", "hover_delay_ms", 0.0, 1000.0, 50.0, " ms", |c| c.island.hover_delay_ms as f32)),
+                row("Độ trễ đóng khi rời chuột", "", slider("island", "collapse_delay_ms", 100.0, 1500.0, 50.0, " ms", |c| c.island.collapse_delay_ms as f32)),
+                row("Thời gian hiện popup", "Thời gian hiện popup âm lượng, Caps Lock…", slider("popups", "duration_ms", 800.0, 5000.0, 100.0, " ms", |c| c.popups.duration_ms as f32)),
             ],
         },
         Page {
-            title: "Popups",
+            title: "Popup nhanh",
             glyph: '\u{E7E7}',
             rows: vec![
-                row("Volume", "", toggle("popups", "volume", |c| c.popups.volume)),
-                row("Microphone mute", "", toggle("popups", "mic", |c| c.popups.mic)),
+                row("Âm lượng", "", toggle("popups", "volume", |c| c.popups.volume)),
+                row("Tắt tiếng micrô", "", toggle("popups", "mic", |c| c.popups.mic)),
                 row("Caps Lock", "", toggle("popups", "caps_lock", |c| c.popups.caps_lock)),
-                row("Brightness", "", toggle("popups", "brightness", |c| c.popups.brightness)),
-                row("Bluetooth devices", "", toggle("popups", "bluetooth", |c| c.popups.bluetooth)),
-                row("Notifications", "New notifications drop down from the island", toggle("popups", "notifications", |c| c.popups.notifications)),
+                row("Độ sáng", "", toggle("popups", "brightness", |c| c.popups.brightness)),
+                row("Thiết bị Bluetooth", "", toggle("popups", "bluetooth", |c| c.popups.bluetooth)),
+                row("Thông báo", "Thông báo mới trượt xuống từ thanh nổi", toggle("popups", "notifications", |c| c.popups.notifications)),
             ],
         },
         Page {
-            title: "Taskbar",
+            title: "Thanh tác vụ",
             glyph: '\u{E75B}',
             rows: vec![
                 row(
-                    "Use PixelPerch's taskbar",
-                    "Hides Windows' taskbar while on. Right-click the dock for Show Windows taskbar.",
+                    "Dùng Dock của PixelPerch",
+                    "Ẩn thanh tác vụ Windows khi bật. Chuột phải vào Dock để hiện lại.",
                     toggle("taskbar", "enabled", |c| c.taskbar.enabled),
                 ),
                 row(
-                    "Shape",
-                    "Hang from the edge like the notch, or float above it",
+                    "Kiểu dáng",
+                    "Gắn sát cạnh màn hình hoặc nổi tách rời",
                     Control::Choice {
                         table: "taskbar",
                         key: "shape",
-                        options: &[("notch", "Notch"), ("island", "Island")],
+                        options: &[("island", "Nổi (đảo kính)"), ("notch", "Treo mép")],
                         get: |c| match c.taskbar.shape {
                             BarShape::Notch => "notch",
                             BarShape::Island => "island",
@@ -181,12 +192,12 @@ pub fn pages() -> Vec<Page> {
                     },
                 ),
                 row(
-                    "Side",
-                    "The dock sits in the middle of this edge",
+                    "Vị trí cạnh",
+                    "Dock nằm ở giữa cạnh màn hình đã chọn",
                     Control::Choice {
                         table: "taskbar",
                         key: "edge",
-                        options: &[("auto", "Same as Windows"), ("bottom", "Bottom"), ("left", "Left"), ("right", "Right"), ("top", "Top")],
+                        options: &[("auto", "Theo Windows"), ("bottom", "Dưới"), ("left", "Trái"), ("right", "Phải"), ("top", "Trên")],
                         get: |c| match c.taskbar.edge {
                             BarEdge::Auto => "auto",
                             BarEdge::Bottom => "bottom",
@@ -197,17 +208,17 @@ pub fn pages() -> Vec<Page> {
                     },
                 ),
                 row(
-                    "Auto-hide",
-                    "Push the pointer against the edge to bring the dock back",
+                    "Tự động ẩn",
+                    "Đẩy chuột sát cạnh màn hình để gọi lại Dock",
                     toggle("taskbar", "autohide", |c| c.taskbar.hiding() != BarHide::Off),
                 ),
                 row(
-                    "Hide the dock",
-                    "With Auto-hide on",
+                    "Điều kiện ẩn Dock",
+                    "Khi Tự động ẩn đang bật",
                     Control::Choice {
                         table: "taskbar",
                         key: "hide",
-                        options: &[("maximized", "Over maximised windows"), ("always", "Always")],
+                        options: &[("maximized", "Khi có cửa sổ phóng to"), ("always", "Luôn ẩn")],
                         get: |c| match c.taskbar.hide {
                             BarHide::Always => "always",
                             BarHide::Maximized | BarHide::Off => "maximized",
@@ -215,12 +226,12 @@ pub fn pages() -> Vec<Page> {
                     },
                 ),
                 row(
-                    "Screens",
+                    "Màn hình hiển thị",
                     "",
                     Control::Choice {
                         table: "taskbar",
                         key: "monitors",
-                        options: &[("all", "Every screen"), ("primary", "Main screen")],
+                        options: &[("all", "Mọi màn hình"), ("primary", "Màn hình chính")],
                         get: |c| match c.taskbar.monitors {
                             BarMonitors::All => "all",
                             BarMonitors::Primary => "primary",
@@ -228,31 +239,32 @@ pub fn pages() -> Vec<Page> {
                     },
                 ),
                 row(
-                    "Apps on each screen",
-                    "With more than one screen",
+                    "Ứng dụng trên từng màn hình",
+                    "Khi dùng nhiều hơn một màn hình",
                     Control::Choice {
                         table: "taskbar",
                         key: "apps",
-                        options: &[("all", "All apps"), ("screen", "Only that screen's")],
+                        options: &[("all", "Tất cả ứng dụng"), ("screen", "Chỉ màn hình đó")],
                         get: |c| match c.taskbar.apps {
                             BarApps::All => "all",
                             BarApps::Screen => "screen",
                         },
                     },
                 ),
-                row("Unread badges", "Counts an app's new notifications on its icon", toggle("taskbar", "badges", |c| c.taskbar.badges)),
-                row("Search on the dock", "Opens Windows' search", toggle("taskbar", "search", |c| c.taskbar.search)),
-                row("Microphone on the dock", "Shows when it's muted or in use; a click opens its settings", toggle("taskbar", "mic", |c| c.taskbar.mic)),
-                row("Clock on the dock", "The notch already shows the time when nothing is playing", toggle("taskbar", "clock", |c| c.taskbar.clock)),
-                row("Show desktop", "A thin strip at the end of the dock", toggle("taskbar", "desktop", |c| c.taskbar.desktop)),
-                row("Icon zoom", "Icons grow under the pointer", toggle("taskbar", "zoom", |c| c.taskbar.zoom)),
+                row("Huy hiệu chưa đọc", "Đếm số thông báo mới trên biểu tượng ứng dụng", toggle("taskbar", "badges", |c| c.taskbar.badges)),
+                row("Nút tìm kiếm trên Dock", "Mở tìm kiếm của Windows", toggle("taskbar", "search", |c| c.taskbar.search)),
+                row("Micrô trên Dock", "Hiện khi tắt tiếng hoặc đang dùng; bấm để mở cài đặt", toggle("taskbar", "mic", |c| c.taskbar.mic)),
+                row("Mạng trên Dock", "Hiện trạng thái LAN / Wi-Fi / Offline và tên mạng khi rê chuột", toggle("taskbar", "network", |c| c.taskbar.network)),
+                row("Đồng hồ trên Dock", "Thanh nổi đã hiển thị giờ khi không phát nhạc", toggle("taskbar", "clock", |c| c.taskbar.clock)),
+                row("Hiện màn hình nền", "Dải mảnh ở cuối Dock để thu nhỏ tất cả cửa sổ", toggle("taskbar", "desktop", |c| c.taskbar.desktop)),
+                row("Phóng to biểu tượng", "Biểu tượng phóng lớn khi rê chuột qua", toggle("taskbar", "zoom", |c| c.taskbar.zoom)),
                 row(
-                    "Animation speed",
-                    "How fast the dock moves",
+                    "Tốc độ chuyển động",
+                    "Độ nhanh các hiệu ứng của Dock",
                     Control::Choice {
                         table: "taskbar",
                         key: "speed",
-                        options: &[("calm", "Calm"), ("normal", "Normal"), ("quick", "Quick")],
+                        options: &[("calm", "Êm ái"), ("normal", "Bình thường"), ("quick", "Nhanh")],
                         get: |c| match c.taskbar.speed {
                             BarSpeed::Calm => "calm",
                             BarSpeed::Normal => "normal",
@@ -260,31 +272,21 @@ pub fn pages() -> Vec<Page> {
                         },
                     },
                 ),
-                row("Size", "How thick the dock is", slider("taskbar", "height", 32.0, 72.0, 2.0, "", |c| c.taskbar.height_dip())),
-                row("Icon size", "How large the app icons are", slider("taskbar", "icons", 100.0, 150.0, 10.0, "%", |c| c.taskbar.icons.clamp(100.0, 150.0))),
-                row("Gap from edge", "Space between an island dock and the screen edge", slider("taskbar", "gap", 0.0, 24.0, 1.0, "", |c| c.taskbar.gap.clamp(0.0, 24.0))),
+                row("Độ dày Dock", "Độ cao hoặc bề rộng của Dock", slider("taskbar", "height", 32.0, 72.0, 2.0, "", |c| c.taskbar.height_dip())),
+                row("Kích thước biểu tượng", "Độ lớn biểu tượng ứng dụng", slider("taskbar", "icons", 100.0, 150.0, 10.0, "%", |c| c.taskbar.icons.clamp(100.0, 150.0))),
+                row("Khoảng cách cạnh", "Khoảng trống khi chọn kiểu Dock nổi", slider("taskbar", "gap", 0.0, 24.0, 1.0, "", |c| c.taskbar.gap.clamp(0.0, 24.0))),
             ],
         },
         Page {
-            title: "Tabs",
+            title: "Thẻ",
             glyph: '\u{E8A9}',
             rows: PANELS
                 .iter()
                 .filter_map(|name| PanelId::from_config_name(name).map(|id| row(id.title(), panel_words(id), Control::Panel(name))))
                 .chain([
                     row(
-                        "Search key",
-                        "Opens the Search tab from any app",
-                        Control::Choice {
-                            table: "search",
-                            key: "key",
-                            options: SEARCH_KEYS,
-                            get: |c| chosen_key(SEARCH_KEYS, c.search.key),
-                        },
-                    ),
-                    row(
-                        "Screenshot key",
-                        "Pick an area or a window, from any app",
+                        "Phím tắt chụp màn hình",
+                        "Chọn vùng hoặc cửa sổ từ bất kỳ ứng dụng nào",
                         Control::Choice {
                             table: "screenshots",
                             key: "key",
@@ -292,72 +294,58 @@ pub fn pages() -> Vec<Page> {
                             get: |c| chosen_key(SHOT_KEYS, c.screenshots.key),
                         },
                     ),
-                    row("Copy screenshots", "Ready to paste; each one is kept in the data folder too", toggle("screenshots", "copy", |c| c.screenshots.copy)),
-                    row("Preview files with Space", "In Explorer and on the desktop; arrow keys go on, Space or Esc closes", toggle("preview", "enabled", |c| c.preview.enabled)),
-                    row("New wallpaper every day", "From the section you switch \"Daily\" on for in the Wallpapers tab", toggle("wallpapers", "daily", |c| c.wallpapers.daily)),
-                    row(
-                        "Temperature",
-                        "For the weather in the Widgets tab",
-                        Control::Choice {
-                            table: "widgets",
-                            key: "units",
-                            options: &[("auto", "Auto"), ("celsius", "°C"), ("fahrenheit", "°F")],
-                            get: |c| c.widgets.units.name(),
-                        },
-                    ),
-                    row("Task Manager rows", "Apps listed in the Task Manager tab", slider("taskmgr", "rows", 4.0, 12.0, 1.0, "", |c| c.taskmgr.rows as f32)),
-                    row(
-                        "Task Manager order",
-                        "",
-                        Control::Choice {
-                            table: "taskmgr",
-                            key: "sort",
-                            options: &[("cpu", "CPU"), ("memory", "Memory")],
-                            get: |c| if c.taskmgr.sort == SortBy::Memory { "memory" } else { "cpu" },
-                        },
-                    ),
+                    row("Chép ảnh chụp màn hình", "Sẵn sàng để dán; mỗi ảnh vẫn lưu trong thư mục dữ liệu", toggle("screenshots", "copy", |c| c.screenshots.copy)),
+                    row("Xem trước tệp bằng Space", "Trong Explorer và màn hình nền; phím mũi tên chuyển tệp", toggle("preview", "enabled", |c| c.preview.enabled)),
                 ])
                 .collect(),
         },
         Page {
-            title: "Music",
+            title: "Nhạc",
             glyph: '\u{E8D6}',
             rows: vec![
-                row(
-                    "Synced lyrics",
-                    "Fetched from LRCLIB using only the song title and artist",
-                    toggle("music", "lyrics", |c| c.music.lyrics),
-                ),
-                row("Island in the music's colour", "While something plays", toggle("music", "tint", |c| c.music.tint)),
+                row("Nhuộm màu theo nhạc", "Đổi màu thanh nổi theo ảnh bìa khi đang phát", toggle("music", "tint", |c| c.music.tint)),
             ],
         },
         Page {
-            title: "Calendar",
-            glyph: '\u{E787}',
-            rows: vec![
-                row("Your calendars", "Google Calendar, Outlook or Todoist, by their secret link", Control::Calendars),
-                row("A note before events", "On the island, 10 minutes before each one starts", toggle("calendar", "notes", |c| c.calendar.notes)),
-            ],
-        },
-        Page {
-            title: "Clipboard",
+            title: "Bảng nhớ tạm",
             glyph: '\u{E77F}',
             rows: vec![
-                row("Clipboard history", "Keep what you copy", toggle("clipboard", "enabled", |c| c.clipboard.enabled)),
-                row("Paste on click", "Clicking an item also pastes it where you were typing", toggle("clipboard", "paste_on_click", |c| c.clipboard.paste_on_click)),
-                row("Keep password copies", "Hidden on screen and encrypted for your Windows account", toggle("clipboard", "capture_private", |c| c.clipboard.capture_private)),
-                row("Items to keep", "Pinned items are always kept", slider("clipboard", "max_items", 20.0, 500.0, 10.0, "", |c| c.clipboard.max_items as f32)),
+                row("Lưu lịch sử nhớ tạm", "Ghi lại những gì bạn đã sao chép", toggle("clipboard", "enabled", |c| c.clipboard.enabled)),
+                row(
+                    "Phím tắt mở nhanh",
+                    "Mở thẳng Bảng nhớ tạm từ bất kỳ ứng dụng nào",
+                    Control::Choice {
+                        table: "clipboard",
+                        key: "key",
+                        options: CLIP_KEYS,
+                        get: |c| chosen_key(CLIP_KEYS, c.clipboard.key),
+                    },
+                ),
+                row("Bấm để dán ngay", "Bấm vào một mục để dán thẳng vào nơi đang nhập", toggle("clipboard", "paste_on_click", |c| c.clipboard.paste_on_click)),
+                row("Lưu bản sao mật khẩu", "Ẩn trên màn hình và mã hóa theo tài khoản Windows", toggle("clipboard", "capture_private", |c| c.clipboard.capture_private)),
+                row("Số mục lưu tối đa", "Các mục đã ghim luôn được giữ lại", slider("clipboard", "max_items", 20.0, 500.0, 10.0, "", |c| c.clipboard.max_items as f32)),
             ],
         },
         Page {
-            title: "Notifications",
+            title: "Thông báo",
             glyph: '\u{EA8F}',
             rows: vec![
-                row("Show notifications", "Mirror Windows notifications in the island", toggle("notifications", "enabled", |c| c.notifications.enabled)),
-                row("Muted apps", "These never pop up", Control::Muted),
+                row("Hiện thông báo", "Đồng bộ thông báo Windows vào thanh nổi", toggle("notifications", "enabled", |c| c.notifications.enabled)),
+                row("Ứng dụng đã tắt tiếng", "Những ứng dụng này sẽ không bật popup", Control::Muted),
             ],
         },
-        Page { title: "Data & about", glyph: '\u{E946}', rows: vec![row("Data folder", "Settings and clipboard history live here", Control::DataFolder), row("Updates", "", Control::Updates)] },
+        Page {
+            title: "Agent",
+            glyph: '\u{E99A}',
+            rows: vec![
+                row(
+                    "Cảnh báo hạn mức thấp",
+                    "Hiện chấm cảnh báo trên thanh nổi khi quota còn dưới mức này (0 = tắt)",
+                    slider("agent", "low_quota_warn_pct", 0.0, 50.0, 5.0, "%", |c| c.agent.low_quota_warn_pct as f32),
+                ),
+            ],
+        },
+        Page { title: "Dữ liệu & Thông tin", glyph: '\u{E946}', rows: vec![row("Thư mục dữ liệu", "Nơi lưu cấu hình và lịch sử nhớ tạm", Control::DataFolder), row("Thông tin", "", Control::About)] },
     ]
 }
 
@@ -410,7 +398,7 @@ mod tests {
 
     #[test]
     fn taskbar_page_edits_the_taskbar_section() {
-        let page = pages().into_iter().find(|p| p.title == "Taskbar").expect("Taskbar page");
+        let page = pages().into_iter().find(|p| p.title == "Thanh tác vụ").expect("Taskbar page");
         let keys: Vec<&str> = page
             .rows
             .iter()
@@ -421,7 +409,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(keys, ["enabled", "shape", "edge", "autohide", "hide", "monitors", "apps", "badges", "search", "mic", "clock", "desktop", "zoom", "speed", "height", "icons", "gap"]);
+        assert_eq!(keys, ["enabled", "shape", "edge", "autohide", "hide", "monitors", "apps", "badges", "search", "mic", "network", "clock", "desktop", "zoom", "speed", "height", "icons", "gap"]);
     }
 
     #[test]
@@ -440,7 +428,7 @@ mod tests {
     #[test]
     fn panels_switch_back_on_in_their_usual_place() {
         let cur = ["music", "clipboard"].map(String::from);
-        assert_eq!(toggle_panel(&cur, "taskmgr", true), ["music", "taskmgr", "clipboard"]);
+        assert_eq!(toggle_panel(&cur, "tools", true), ["music", "tools", "clipboard"]);
         assert_eq!(toggle_panel(&cur, "music", false), ["clipboard"]);
         assert_eq!(toggle_panel(&cur, "music", true), ["music", "clipboard"]);
     }

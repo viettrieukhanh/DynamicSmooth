@@ -64,7 +64,7 @@ pub enum Page {
 impl Page {
     pub fn install() -> Page {
         if build() < WINDOWS_11 {
-            return Page::Trouble("PixelPerch needs Windows 11.".into());
+            return Page::Trouble("PixelPerch yêu cầu Windows 11.".into());
         }
         Page::Install { dir: install::default_dir(), notifications: true }
     }
@@ -76,10 +76,10 @@ impl Page {
     /// The main button, if there is one.
     fn button(&self) -> Option<&'static str> {
         match self {
-            Page::Install { .. } => Some("Install"),
-            Page::Remove { .. } => Some("Remove"),
+            Page::Install { .. } => Some("Cài đặt"),
+            Page::Remove { .. } => Some("Gỡ bỏ"),
             Page::Busy(_) => None,
-            Page::Done(..) | Page::Trouble(_) => Some("Close"),
+            Page::Done(..) | Page::Trouble(_) => Some("Đóng"),
         }
     }
 }
@@ -93,20 +93,20 @@ fn build() -> u32 {
 }
 
 fn installed_page(done: std::result::Result<Option<Outcome>, String>) -> Page {
-    let how = "Rest the pointer on the island at the top of the screen to open it. It starts with Windows; that and everything else is in its Settings.";
-    let later = |why: &str| format!("{how}\n\nNotifications aren't set up: {why}. You can do it later in the Notifications tab.");
+    let how = "Đưa chuột lên thanh nổi ở cạnh trên màn hình để mở. Ứng dụng tự khởi động cùng Windows; bạn có thể tùy chỉnh mọi thứ trong Cài đặt.";
+    let later = |why: &str| format!("{how}\n\nThông báo chưa được thiết lập: {why}. Bạn có thể thiết lập sau trong thẻ Thông báo.");
     match done {
-        Ok(None | Some(Outcome::Done)) => Page::Done("PixelPerch is running".into(), how.into()),
-        Ok(Some(Outcome::Declined)) => Page::Done("PixelPerch is running".into(), later("permission wasn't given")),
-        Ok(Some(Outcome::Failed(e))) => Page::Done("PixelPerch is running".into(), later(e.trim().trim_end_matches('.'))),
+        Ok(None | Some(Outcome::Done)) => Page::Done("PixelPerch đang chạy".into(), how.into()),
+        Ok(Some(Outcome::Declined)) => Page::Done("PixelPerch đang chạy".into(), later("chưa được cấp quyền")),
+        Ok(Some(Outcome::Failed(e))) => Page::Done("PixelPerch đang chạy".into(), later(e.trim().trim_end_matches('.'))),
         Err(e) => Page::Trouble(e),
     }
 }
 
 fn removed_page(done: std::result::Result<(), String>, data: bool) -> Page {
     match done {
-        Ok(()) if data => Page::Done("PixelPerch is removed".into(), "Its settings and history are gone too.".into()),
-        Ok(()) => Page::Done("PixelPerch is removed".into(), "Its settings are kept for the next time.".into()),
+        Ok(()) if data => Page::Done("Đã gỡ bỏ PixelPerch".into(), "Cài đặt và lịch sử cũng đã được xóa.".into()),
+        Ok(()) => Page::Done("Đã gỡ bỏ PixelPerch".into(), "Cài đặt của bạn vẫn được giữ lại cho lần sau.".into()),
         Err(e) => Page::Trouble(e),
     }
 }
@@ -169,7 +169,7 @@ fn create(page: Page) -> Result<HWND> {
             ..Default::default()
         };
         RegisterClassExW(&wc);
-        let title = if matches!(page, Page::Remove { .. }) { w!("Remove PixelPerch") } else { w!("PixelPerch Setup") };
+        let title = if matches!(page, Page::Remove { .. }) { w!("Gỡ bỏ PixelPerch") } else { w!("Cài đặt PixelPerch") };
         let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, CLASS, title, STYLE, CW_USEDEFAULT, CW_USEDEFAULT, W as i32, H as i32, None, None, Some(instance.into()), None)?;
         let dpi = GetDpiForWindow(hwnd);
         centre(hwnd, dpi);
@@ -239,7 +239,7 @@ fn pick_folder(owner: HWND) -> Result<PathBuf> {
     unsafe {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
-        dialog.SetTitle(w!("Where PixelPerch goes"))?;
+        dialog.SetTitle(w!("Chọn thư mục cài đặt PixelPerch"))?;
         // Fails too when it is closed without a choice.
         dialog.Show(Some(owner))?;
         let p = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
@@ -330,10 +330,10 @@ impl Win {
     fn go(&mut self) {
         match self.page.clone() {
             Page::Install { dir, notifications } => {
-                let busy = if notifications { "Installing. Windows asks for your permission for notifications…" } else { "Installing…" };
+                let busy = if notifications { "Đang cài đặt. Windows sẽ hỏi quyền đọc thông báo…" } else { "Đang cài đặt…" };
                 self.work(busy, move || installed_page(install::install(&dir, notifications)));
             }
-            Page::Remove { dir, data } => self.work("Removing. Windows may ask for your permission…", move || removed_page(install::uninstall(&dir, data), data)),
+            Page::Remove { dir, data } => self.work("Đang gỡ bỏ. Windows có thể hỏi quyền quản trị…", move || removed_page(install::uninstall(&dir, data), data)),
             Page::Busy(_) => {}
             Page::Done(..) | Page::Trouble(_) => self.close(),
         }
@@ -400,17 +400,17 @@ fn draw(p: &mut Painter, page: &Page, hits: &mut Vec<(RectF, Hit)>) {
         Page::Install { dir, notifications } => {
             draw_folder(p, RectF { h: 64.0, ..body }, &dir.to_string_lossy(), hits);
             let r = RectF { y: body.y + 72.0, h: 64.0, ..body };
-            draw_switch(p, r, "Notifications in the island", "Windows asks for your permission once", *notifications, hits);
-            note(p, "It starts with Windows, for this account only.");
+            draw_switch(p, r, "Hiện thông báo trên thanh nổi", "Windows sẽ hỏi quyền một lần", *notifications, hits);
+            note(p, "Ứng dụng khởi động cùng Windows, chỉ cho tài khoản này.");
         }
         Page::Remove { dir, data } => {
-            draw_text(p, body, "Remove PixelPerch from this PC?", &format!("It is in {}", dir.display()));
+            draw_text(p, body, "Gỡ bỏ PixelPerch khỏi máy tính?", &format!("Thư mục hiện tại: {}", dir.display()));
             let r = RectF { y: body.y + 84.0, h: 64.0, ..body };
-            draw_switch(p, r, "Delete settings and history too", "Clipboard history, screenshots and wallpapers", *data, hits);
+            draw_switch(p, r, "Xóa luôn cài đặt và lịch sử", "Lịch sử nhớ tạm và ảnh chụp màn hình", *data, hits);
         }
-        Page::Busy(what) => draw_text(p, body, "One moment", what),
+        Page::Busy(what) => draw_text(p, body, "Vui lòng đợi", what),
         Page::Done(title, text) => draw_text(p, body, title, text),
-        Page::Trouble(text) => draw_text(p, body, "That didn't work", text),
+        Page::Trouble(text) => draw_text(p, body, "Không thành công", text),
     }
     if let Some(label) = page.button() {
         let b = RectF { x: W - PAD - 116.0, y: H - 60.0, w: 116.0, h: 36.0 };
@@ -429,7 +429,7 @@ fn draw_head(p: &mut Painter) {
     let title = TextStyle { size: 22.0, weight: 700, color: WHITE, ..TextStyle::default() };
     p.text("PixelPerch", RectF { x: PAD + 60.0, y: 26.0, w: 240.0, h: 30.0 }, &title);
     let sub = TextStyle { size: 12.0, color: faint(0x96), ..TextStyle::default() };
-    p.text(concat!("Version ", env!("CARGO_PKG_VERSION")), RectF { x: PAD + 60.0, y: 55.0, w: 240.0, h: 18.0 }, &sub);
+    p.text(concat!("Phiên bản ", env!("CARGO_PKG_VERSION")), RectF { x: PAD + 60.0, y: 55.0, w: 240.0, h: 18.0 }, &sub);
 }
 
 fn draw_text(p: &mut Painter, r: RectF, title: &str, text: &str) {
@@ -460,10 +460,10 @@ fn card(p: &mut Painter, r: RectF, label: &str, text: &str, room: f32) {
 }
 
 fn draw_folder(p: &mut Painter, r: RectF, dir: &str, hits: &mut Vec<(RectF, Hit)>) {
-    card(p, r, "Folder", dir, 90.0);
+    card(p, r, "Thư mục", dir, 90.0);
     let b = RectF { x: r.x + r.w - 18.0 - 78.0, y: r.y + 17.0, w: 78.0, h: 30.0 };
     p.round_rect(b, 15.0, faint(0x1C));
-    p.text("Change", b, &TextStyle { size: 12.0, weight: 600, color: WHITE, align: Align::Center, ..TextStyle::default() });
+    p.text("Thay đổi", b, &TextStyle { size: 12.0, weight: 600, color: WHITE, align: Align::Center, ..TextStyle::default() });
     hits.push((b, Hit::Folder));
 }
 
@@ -493,13 +493,13 @@ mod tests {
         let dir = PathBuf::from(r"C:\Users\You\AppData\Local\Programs\PixelPerch");
         assert_eq!(hits("setup-install", &Page::Install { dir: dir.clone(), notifications: true }), [Hit::Folder, Hit::Switch, Hit::Main]);
         assert_eq!(hits("setup-remove", &Page::remove(dir)), [Hit::Switch, Hit::Main]);
-        assert_eq!(hits("setup-busy", &Page::Busy("Installing…")), []);
+        assert_eq!(hits("setup-busy", &Page::Busy("Đang cài đặt…")), []);
         assert_eq!(hits("setup-done", &installed_page(Ok(Some(Outcome::Declined)))), [Hit::Main]);
     }
 
     #[test]
     fn the_app_runs_even_without_notifications() {
-        assert!(matches!(installed_page(Ok(Some(Outcome::Failed("no".into())))), Page::Done(_, t) if t.contains("no. You can do it later")));
+        assert!(matches!(installed_page(Ok(Some(Outcome::Failed("no".into())))), Page::Done(_, t) if t.contains("no. Bạn có thể thiết lập sau")));
         assert!(matches!(installed_page(Err("full".into())), Page::Trouble(t) if t == "full"));
         assert!(build() >= 10000);
     }

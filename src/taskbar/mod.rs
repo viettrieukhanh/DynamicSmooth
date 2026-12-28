@@ -43,11 +43,16 @@ thread_local! {
     /// How long the dock's animations take next to the usual ones (see
     /// `BarSpeed`), for the popups it opens.
     static PACE: Cell<f32> = const { Cell::new(1.0) };
+    static MOTION_STYLE: Cell<crate::config::MotionStyle> = const { Cell::new(crate::config::MotionStyle::Springy) };
 }
 
 /// The dock's animation pace, for a popup's visual.
 pub(super) fn pace() -> f32 {
     PACE.with(Cell::get)
+}
+
+pub(super) fn motion_style() -> crate::config::MotionStyle {
+    MOTION_STYLE.with(Cell::get)
 }
 use std::collections::{HashMap, VecDeque};
 
@@ -64,6 +69,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::config::{BarHide, Config, TaskbarCfg, Theme};
+use crate::controls::network::NetworkStatus;
 use crate::controls::system::send_keys;
 use crate::events::{AppEvent, EventSender, WM_APP_ANIM_DONE, WM_APP_NUMBER, WM_APP_TASKS};
 use crate::layout::RectI;
@@ -89,6 +95,9 @@ const TIMER_EXPLORER: usize = 5;
 const TIMER_LENS: usize = 7;
 /// A second look at the windows; see `look_again`.
 const TIMER_LOOK: usize = 8;
+/// App launch hop animation frame timer.
+const TIMER_HOP: usize = 9;
+const HOP_MAX_MS: u64 = 2400;
 const LOOK_MS: u32 = 500;
 const EXPLORER_MS: u32 = 500;
 const EXPLORER_LOOKS: u32 = 20;
@@ -133,6 +142,8 @@ enum Deferred {
     Battery,
     /// The microphone was muted or unmuted, or is another one now.
     Mic,
+    /// Active network connection changed (LAN, Wi-Fi, offline).
+    Network(NetworkStatus),
     /// A shell hook message (code, lParam).
     Shell(usize, isize),
     /// A window was cloaked or uncloaked.
@@ -194,8 +205,12 @@ struct Host {
     held: Vec<RectI>,
     /// The bar (raw HWND) and part under the pointer.
     hover: Option<(isize, BarHit)>,
+    /// The bar (raw HWND) and part currently pressed down.
+    pressed_hit: Option<(isize, BarHit)>,
     /// Whether the microphone is muted; `None` without one.
     mic: Option<bool>,
+    /// Active network connection (LAN, Wi-Fi, offline, name).
+    network: NetworkStatus,
     /// (percent, charging) as last drawn; `None` without a battery.
     battery: Option<(u8, bool)>,
     /// Battery and power source notifications, on the first bar.
@@ -228,6 +243,8 @@ struct Host {
     over: drop::DragOver,
     /// Win+1 to 9, while ours replaces Windows' taskbar.
     number_keys: Option<numkeys::NumberKeys>,
+    /// Apps currently hopping after launch until their first window opens.
+    hopping: HashMap<String, std::time::Instant>,
 }
 
 /// Runs `f` on the host unless it is already running; `None` when busy.
@@ -259,6 +276,7 @@ fn run(job: Deferred) {
         Deferred::AnimDone(key) => slot.iter_mut().for_each(|h| h.on_anim_done(key)),
         Deferred::Battery => slot.iter_mut().for_each(Host::refresh_battery),
         Deferred::Mic => slot.iter_mut().for_each(Host::refresh_mic),
+        Deferred::Network(s) => slot.iter_mut().for_each(|h| h.refresh_network(s.clone())),
         Deferred::Shell(code, lp) => slot.iter_mut().for_each(|h| h.on_shell(code, lp)),
         Deferred::Window(w) => slot.iter_mut().for_each(|h| h.on_window(w)),
         Deferred::Close(w) => slot.iter_mut().for_each(|h| h.on_close(w)),
@@ -283,7 +301,11 @@ fn sync_slot(slot: &mut Option<Host>, cfg: &Config, dev: &RenderDevice, tx: &Eve
         let pins_changed = h.cfg.pinned != cfg.taskbar.pinned;
         h.cfg = cfg.taskbar.clone();
         PACE.with(|p| p.set(h.cfg.speed.pace()));
-        h.bars.iter_mut().for_each(|b| b.visual.set_pace(h.cfg.speed.pace()));
+        MOTION_STYLE.with(|m| m.set(cfg.general.motion));
+        h.bars.iter_mut().for_each(|b| {
+            b.visual.set_pace(h.cfg.speed.pace());
+            b.visual.set_motion_style(cfg.general.motion);
+        });
         if pins_changed {
             h.load_pins();
         }
@@ -304,6 +326,7 @@ pub fn on_event(e: &AppEvent) {
     match e {
         AppEvent::TrayChanged => run(Deferred::Tray),
         AppEvent::MicMuted(_) | AppEvent::AudioDeviceChanged => run(Deferred::Mic),
+        AppEvent::NetworkChanged(s) => run(Deferred::Network(s.clone())),
         AppEvent::Notifications(all) => {
             NOTES.with_borrow_mut(|n| *n = all.clone());
             run(Deferred::Notifications(all.clone()));
@@ -382,6 +405,7 @@ impl Host {
     /// Windows' bar given back) when no bar could be made.
     fn start(mode: Mode, cfg: &Config, dev: &RenderDevice, tx: &EventSender) -> Option<Host> {
         PACE.with(|p| p.set(cfg.taskbar.speed.pace()));
+        MOTION_STYLE.with(|m| m.set(cfg.general.motion));
         let mut h = Host {
             mode,
             side: geometry::resolve_side(cfg.taskbar.edge, explorer::windows_side()),
@@ -399,7 +423,9 @@ impl Host {
             work_guard: workarea::Guard::default(),
             held: Vec::new(),
             hover: None,
+            pressed_hit: None,
             mic: mic_muted(),
+            network: crate::controls::network::status(),
             battery: crate::controls::system::battery(),
             power: Vec::new(),
             tasks: TaskList::new(),
@@ -418,6 +444,7 @@ impl Host {
             press: None,
             over: drop::DragOver::default(),
             number_keys: None,
+            hopping: HashMap::new(),
         };
         if mode == Mode::Real {
             // The watchdog first: from the moment Windows' bar is hidden,
@@ -565,10 +592,47 @@ impl Host {
     fn set_theme(&mut self, t: &Theme) {
         self.theme = t.clone();
         for b in &mut self.bars {
+            let _ = b.visual.refresh_shadow_theme(&self.dev, t);
             if let Err(e) = b.visual.set_theme(t) {
                 log::debug(&format!("taskbar theme failed: {e}"));
             }
         }
+    }
+
+    pub(super) fn start_hop(&mut self, key: &str) {
+        if motion_style() == crate::config::MotionStyle::Calm {
+            return;
+        }
+        self.hopping.insert(key.to_string(), std::time::Instant::now());
+        if let Some(b) = self.bars.first() {
+            unsafe {
+                SetTimer(Some(b.hwnd), TIMER_HOP, 16, None);
+            }
+        }
+    }
+
+    pub(super) fn hop_dip(&self, key: &str) -> f32 {
+        let Some(started) = self.hopping.get(key) else { return 0.0 };
+        let ms = started.elapsed().as_millis() as f32;
+        let period = 520.0 * pace();
+        let phase = (ms / period).fract();
+        (phase * std::f32::consts::PI).sin().abs() * 7.0
+    }
+
+    fn on_hop_timer(&mut self, hwnd: HWND) {
+        let now = std::time::Instant::now();
+        let groups = self.tasks.groups();
+        self.hopping.retain(|key, started| {
+            let expired = now.saturating_duration_since(*started).as_millis() as u64 >= HOP_MAX_MS;
+            let opened = groups.iter().any(|g| g.key == *key && !g.windows.is_empty());
+            !expired && !opened
+        });
+        if self.hopping.is_empty() {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_HOP);
+            }
+        }
+        self.redraw_all();
     }
 
     fn scene(&mut self, i: usize) -> BarScene {
@@ -579,8 +643,10 @@ impl Host {
             clock: self.cfg.clock.then(|| if self.side.is_vertical() { clock::clock_text_short() } else { clock::clock_text() }),
             accent: self.theme.accent,
             hover: self.hover.filter(|(h, _)| *h == hwnd.0 as isize).map(|(_, p)| p),
+            pressed: self.pressed_hit.filter(|(h, _)| *h == hwnd.0 as isize).map(|(_, p)| p),
             search: self.cfg.search,
             mic: self.mic_button(),
+            network: self.cfg.network.then(|| self.network.clone()),
             battery: self.battery,
             tasks,
             tray,
@@ -647,6 +713,13 @@ impl Host {
         if now != self.mic {
             self.mic = now;
             self.refresh_tray();
+            self.redraw_all();
+        }
+    }
+
+    fn refresh_network(&mut self, status: NetworkStatus) {
+        if status != self.network {
+            self.network = status;
             self.redraw_all();
         }
     }
@@ -774,7 +847,9 @@ impl Host {
             return;
         }
         let next = match at {
-            Some(px) if self.cfg.zoom => lens::Lens { at: px as f32 / b.monitor.scale, on: true, ..b.lens },
+            Some(px) if self.cfg.zoom => {
+                lens::Lens { at: px as f32 / b.monitor.scale, on: true, ..b.lens }
+            }
             _ => lens::Lens { on: false, ..b.lens },
         };
         if next == b.lens {
@@ -900,7 +975,7 @@ impl Host {
             return self.on_flyout(msg, lp);
         }
         if self.peek.as_ref().is_some_and(|p| p.hwnd == hwnd) {
-            return self.on_peek(msg, lp);
+            return self.on_peek(msg, wp, lp);
         }
         let i = self.bar_index(hwnd)?;
         if msg != 0 && msg == SHELL_MSG.get() {
@@ -923,11 +998,19 @@ impl Host {
             WM_TIMER if wp.0 == TIMER_LENS => self.on_lens_timer(i),
             WM_APP_NUMBER => self.on_number(wp.0, lp.0 != 0),
             // The end of a drag isn't a click.
-            WM_LBUTTONUP if self.end_press() => {}
+            WM_LBUTTONUP if self.end_press() => {
+                if self.pressed_hit.take().is_some() {
+                    self.redraw(i);
+                }
+            }
             WM_CAPTURECHANGED => {
+                if self.pressed_hit.take().is_some() {
+                    self.redraw(i);
+                }
                 self.end_press();
             }
             WM_TIMER if wp.0 == TIMER_LOOK => self.on_look_timer(hwnd),
+            WM_TIMER if wp.0 == TIMER_HOP => self.on_hop_timer(hwnd),
             WM_TIMER if wp.0 == TIMER_EXPLORER => self.on_explorer_timer(hwnd),
             WM_TIMER if wp.0 == tuck::TIMER_EDGE => self.on_edge_timer(i),
             WM_TIMER if wp.0 == tuck::TIMER_AWAY => self.on_away_timer(i),
@@ -936,6 +1019,11 @@ impl Host {
             WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_MBUTTONUP | WM_RBUTTONUP if self.bars[i].hiding.place() != Place::Out => {}
             WM_LBUTTONDOWN => {
                 let (x, y) = point(lp);
+                if let Some(hit) = self.bars[i].hit(x, y) {
+                    self.bars[i].bloom_hit(hit, x, y, &self.theme);
+                    self.pressed_hit = Some((hwnd.0 as isize, hit));
+                    self.redraw(i);
+                }
                 self.on_press(i, x, y);
             }
             WM_MOUSEMOVE => {
@@ -948,7 +1036,13 @@ impl Host {
                 }
                 self.set_hover(i, self.bars[i].hit(x, y));
             }
-            WM_MOUSELEAVE => self.on_bar_left(i),
+            WM_MOUSELEAVE => {
+                if self.pressed_hit.take().is_some() {
+                    self.redraw(i);
+                }
+                self.bars[i].set_lift(false);
+                self.on_bar_left(i);
+            }
             WM_MOUSEHOVER => self.on_bar_hover(i),
             WM_LBUTTONDBLCLK => {
                 let (x, y) = point(lp);
@@ -957,6 +1051,9 @@ impl Host {
                 }
             }
             WM_LBUTTONUP => {
+                if self.pressed_hit.take().is_some() {
+                    self.redraw(i);
+                }
                 self.tip.hide();
                 let (x, y) = point(lp);
                 match self.bars[i].hit(x, y) {
@@ -976,6 +1073,7 @@ impl Host {
                 if let Some(BarHit::Task(g)) = self.bars[i].hit(x, y)
                     && let Some(group) = self.bar_groups(i).get(g).cloned()
                 {
+                    self.start_hop(&group.key);
                     self.launch_group(&group);
                 }
             }
@@ -1020,6 +1118,7 @@ impl Host {
                 let _ = TrackMouseEvent(&mut t);
             }
         }
+        self.bars[i].set_lift(new.is_some());
         self.bars[i].show_hover(part, &self.theme);
         self.peek_follows(i, part);
     }
@@ -1037,7 +1136,7 @@ fn click(h: BarHit, tx: &EventSender) {
         BarHit::Clock => send_keys(&[win, u16::from(b'N')]),
         BarHit::Desktop => send_keys(&[win, u16::from(b'D')]),
         BarHit::Mic => crate::controls::system::open(tray::MIC_SETTINGS),
-        BarHit::Battery => tx.send(AppEvent::OpenControls),
+        BarHit::Battery | BarHit::Network => tx.send(AppEvent::OpenControls),
         BarHit::Task(_) | BarHit::More | BarHit::Tray(_) | BarHit::Chevron => {}
     }
 }
@@ -1088,11 +1187,11 @@ mod tests {
         let base = TaskbarCfg::default();
         assert!(same_bars(&base, &TaskbarCfg { pinned: Some(vec![]), ..base.clone() }));
         assert!(!same_bars(&base, &TaskbarCfg { height: 40.0, ..base.clone() }));
-        assert!(!same_bars(&base, &TaskbarCfg { shape: BarShape::Island, gap: 0.0, ..base.clone() }));
-        // A notch ignores the gap; an island moves with it.
-        assert!(same_bars(&base, &TaskbarCfg { gap: 0.0, ..base.clone() }));
-        let island = TaskbarCfg { shape: BarShape::Island, ..base.clone() };
-        assert!(!same_bars(&island, &TaskbarCfg { gap: 0.0, ..island.clone() }));
+        assert!(!same_bars(&base, &TaskbarCfg { shape: BarShape::Notch, gap: 0.0, ..base.clone() }));
+        // An island moves with its gap; a notch ignores it.
+        assert!(!same_bars(&base, &TaskbarCfg { gap: 0.0, ..base.clone() }));
+        let notch = TaskbarCfg { shape: BarShape::Notch, ..base.clone() };
+        assert!(same_bars(&notch, &TaskbarCfg { gap: 0.0, ..notch.clone() }));
         assert!(!same_bars(&base, &TaskbarCfg { edge: crate::config::BarEdge::Left, ..base.clone() }));
         // Turning auto-hide on or off moves windows, not the docks.
         assert!(same_bars(&base, &TaskbarCfg { autohide: false, ..base.clone() }));

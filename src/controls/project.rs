@@ -34,10 +34,10 @@ pub fn mode_of(bits: u32) -> Option<ProjectMode> {
 
 pub fn label(m: ProjectMode) -> &'static str {
     match m {
-        ProjectMode::PcOnly => "PC screen only",
-        ProjectMode::Duplicate => "Duplicate",
-        ProjectMode::Extend => "Extend",
-        ProjectMode::SecondOnly => "Second screen only",
+        ProjectMode::PcOnly => "Chỉ màn hình máy tính",
+        ProjectMode::Duplicate => "Nhân bản",
+        ProjectMode::Extend => "Mở rộng",
+        ProjectMode::SecondOnly => "Chỉ màn hình thứ hai",
     }
 }
 
@@ -61,7 +61,7 @@ pub fn current() -> Option<ProjectMode> {
 pub fn set(m: ProjectMode) -> Result<(), String> {
     let flags = SET_DISPLAY_CONFIG_FLAGS(topology_bits(m)) | SDC_APPLY;
     let r = unsafe { SetDisplayConfig(None, None, flags) };
-    if r == 0 { Ok(()) } else { Err("Windows couldn't switch the display mode".into()) }
+    if r == 0 { Ok(()) } else { Err("Windows không thể chuyển chế độ hiển thị".into()) }
 }
 
 #[cfg(test)]

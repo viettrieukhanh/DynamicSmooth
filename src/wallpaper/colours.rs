@@ -60,16 +60,33 @@ fn lightness(c: Rgba) -> f32 {
     0.299 * f32::from(c.0) + 0.587 * f32::from(c.1) + 0.114 * f32::from(c.2)
 }
 
+fn relative_luminance(c: Rgba) -> f32 {
+    let ch = |v: u8| {
+        let x = f32::from(v) / 255.0;
+        if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * ch(c.0) + 0.7152 * ch(c.1) + 0.0722 * ch(c.2)
+}
+
+fn contrast_ratio(a: Rgba, b: Rgba) -> f32 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
 /// A dark island in the picture's own colour.
 fn theme_of(bgra: &[u8]) -> Theme {
     let glass = |tint, accent| Theme { backdrop: Backdrop::Glass, tint, accent, ..Theme::default() };
     let Some((hue, s)) = main_hue(bgra) else {
         return glass(Rgba(0x1E, 0x1E, 0x21, TINT_ALPHA), Rgba(0xE4, 0xE4, 0xEA, 0xFF));
     };
-    // Paler until it is light enough (pure blue is dark at its brightest).
+    let dark_bg = Rgba(0x13, 0x13, 0x18, 0xFF);
+    // Paler until it is light enough and meets WCAG 5.0 contrast on dark glass.
     let pale = |i: i32| rgb(hue, (s.clamp(0.45, 0.75) - 0.05 * i as f32).max(0.0), 1.0, 0xFF);
-    let accent = (0..).map(pale).find(|c| lightness(*c) >= ACCENT_LIGHT).unwrap_or(Rgba(0xFF, 0xFF, 0xFF, 0xFF));
-    glass(rgb(hue, s.clamp(0.3, 0.6), 0.17, TINT_ALPHA), accent)
+    let accent = (0..24)
+        .map(pale)
+        .find(|c| lightness(*c) >= ACCENT_LIGHT && contrast_ratio(*c, dark_bg) >= 5.0)
+        .unwrap_or(Rgba(0xFF, 0xFF, 0xFF, 0xFF));
+    glass(rgb(hue, s.clamp(0.22, 0.48), 0.14, 0xAC), accent)
 }
 
 /// Looks at the desktop's picture in the background; tells when its colours
@@ -130,5 +147,15 @@ mod tests {
         let t = theme_of(&fill(90, 90, 90, 16));
         assert!(t.tint.0.abs_diff(t.tint.2) < 6 && t.accent.0.abs_diff(t.accent.2) < 8);
         assert_eq!(theme_of(&[]).tint, t.tint);
+    }
+
+    #[test]
+    fn accent_meets_wcag_contrast_for_every_hue() {
+        let dark_bg = Rgba(0x13, 0x13, 0x18, 0xFF);
+        for h in (0..360).step_by(15) {
+            let c = rgb(h as f32, 1.0, 1.0, 255);
+            let t = theme_of(&fill(c.0, c.1, c.2, 16));
+            assert!(contrast_ratio(t.accent, dark_bg) >= 5.0, "hue {h}: {:?}", t.accent);
+        }
     }
 }

@@ -26,7 +26,7 @@ use crate::render::island::IslandVisual;
 use crate::ui::painter::{Align, TextCache, TextStyle, draw_on};
 
 const CLASS: PCWSTR = w!("PixelPerchPicker");
-const HINT: &str = "Drag over an area, or click a window  ·  Enter takes everything  ·  Esc";
+const HINT: &str = "Kéo để chọn vùng, hoặc bấm vào cửa sổ  ·  Enter chụp toàn màn  ·  Esc hủy";
 
 /// Less movement than this (px) is a click, not an area.
 const CLICK: i32 = 4;

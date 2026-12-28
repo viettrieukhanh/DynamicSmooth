@@ -14,27 +14,149 @@
 //! Size, offset and corner radius are animated by the compositor itself
 //! (spring animations), so the app does no per-frame work.
 
+use std::collections::VecDeque;
+use std::sync::Once;
+use std::time::Instant;
+
 use windows::Foundation::Numerics::{Vector2, Vector3};
 use windows::Foundation::{IReference, TimeSpan, TypedEventHandler};
 use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    AnimationIterationBehavior, CompositionBatchTypes, CompositionBrush, CompositionDrawingSurface, CompositionPropertySet, CompositionRoundedRectangleGeometry,
-    CompositionStretch, Compositor, ContainerVisual, SpriteVisual, Vector2KeyFrameAnimation, Vector3KeyFrameAnimation,
+    AnimationIterationBehavior, CompositionBatchTypes, CompositionBrush, CompositionDrawingSurface, CompositionGeometry,
+    CompositionPropertySet, CompositionRoundedRectangleGeometry, CompositionShape, CompositionSpriteShape, CompositionStretch,
+    Compositor, ContainerVisual, ShapeVisual, SpriteVisual, Vector2KeyFrameAnimation, Vector3KeyFrameAnimation,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-use windows::core::{HSTRING, Interface, Result};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, LWA_ALPHA, PostMessageW, RegisterClassExW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos,
+    ShowWindow, WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows::core::{HSTRING, Interface, Result, w};
 
-use crate::config::{Backdrop, Rgba, Theme};
+use crate::config::{Backdrop, MotionStyle, Rgba, Theme};
 use crate::events::WM_APP_ANIM_DONE;
+use crate::layout::{RectF, RectI};
 use crate::render::device::RenderDevice;
+use crate::render::motion::{Animated, Motion, Spring};
 use crate::render::shoulder::{Edge, Shoulders, body_clip};
+use crate::ui::painter::is_light_theme;
 
-/// Spring feel: slightly under-damped, quick.
-const SPRING_DAMPING: f32 = 0.82;
-const SPRING_PERIOD_100NS: i64 = 450_000; // 45 ms
+/// Light-weight backdrop window sitting behind floating glass islands to render
+/// a soft 2-tier GPU `CompositionNineGridBrush` drop shadow without clipping.
+struct ShadowHost {
+    hwnd: HWND,
+    _target: DesktopWindowTarget,
+    root: ContainerVisual,
+    s1: SpriteVisual,
+    s2: SpriteVisual,
+    reach: f32,
+    origin: (i32, i32),
+    main_origin: (i32, i32),
+    scale: f32,
+    dark: bool,
+    visible: bool,
+}
+
+impl ShadowHost {
+    fn create(dev: &RenderDevice, scale: f32, dark: bool) -> Result<Self> {
+        unsafe extern "system" fn shadow_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> windows::Win32::Foundation::LRESULT {
+            if msg == WM_NCHITTEST {
+                return windows::Win32::Foundation::LRESULT(HTTRANSPARENT as isize);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        static ONCE: Once = Once::new();
+        let cls = w!("PixelPerchShadow");
+        ONCE.call_once(|| unsafe {
+            if let Ok(inst) = GetModuleHandleW(None) {
+                let wc = WNDCLASSEXW {
+                    cbSize: size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(shadow_wndproc),
+                    hInstance: inst.into(),
+                    lpszClassName: cls,
+                    ..Default::default()
+                };
+                RegisterClassExW(&wc);
+            }
+        });
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP,
+                cls,
+                w!("PixelPerch shadow"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(GetModuleHandleW(None)?.into()),
+                None,
+            )?
+        };
+        unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)? };
+        let c = &dev.compositor;
+        let interop: ICompositorDesktopInterop = c.cast()?;
+        let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, true)? };
+        let root = c.CreateContainerVisual()?;
+        root.SetRelativeSizeAdjustment(Vector2 { x: 1.0, y: 1.0 })?;
+        target.SetRoot(&root)?;
+
+        let (nine, reach) = dev.shadow_brush(scale, dark)?;
+        let s1 = c.CreateSpriteVisual()?;
+        s1.SetBrush(&nine)?;
+        s1.SetIsVisible(false)?;
+        let s2 = c.CreateSpriteVisual()?;
+        s2.SetBrush(&nine)?;
+        s2.SetIsVisible(false)?;
+        let kids = root.Children()?;
+        kids.InsertAtTop(&s1)?;
+        kids.InsertAtTop(&s2)?;
+
+        Ok(Self {
+            hwnd,
+            _target: target,
+            root,
+            s1,
+            s2,
+            reach,
+            origin: (0, 0),
+            main_origin: (0, 0),
+            scale,
+            dark,
+            visible: false,
+        })
+    }
+
+    fn set_theme(&mut self, dev: &RenderDevice, dark: bool) -> Result<()> {
+        if self.dark == dark {
+            return Ok(());
+        }
+        self.dark = dark;
+        let (nine, reach) = dev.shadow_brush(self.scale, dark)?;
+        self.reach = reach;
+        self.s1.SetBrush(&nine)?;
+        self.s2.SetBrush(&nine)?;
+        Ok(())
+    }
+
+    fn sprite_geom(&self, size: Vector2, offset: Vector2) -> (Vector2, Vector3) {
+        let r = self.reach;
+        let drop_y = (r * 0.18).round();
+        let dx = (self.main_origin.0 - self.origin.0) as f32;
+        let dy = (self.main_origin.1 - self.origin.1) as f32;
+        (
+            Vector2 { x: size.x + 2.0 * r, y: size.y + 2.0 * r },
+            Vector3 { x: offset.x + dx - r, y: offset.y + dy - r + drop_y, z: 0.0 },
+        )
+    }
+}
 
 pub struct IslandVisual {
     _target: DesktopWindowTarget,
@@ -43,11 +165,22 @@ pub struct IslandVisual {
     geometry: CompositionRoundedRectangleGeometry,
     backdrop: SpriteVisual,
     tint: SpriteVisual,
+    rim: ShapeVisual,
+    rim_shape: CompositionSpriteShape,
+    island2: ContainerVisual,
+    geometry2: CompositionRoundedRectangleGeometry,
+    backdrop2: SpriteVisual,
+    tint2: SpriteVisual,
+    rim2: ShapeVisual,
+    rim_shape2: CompositionSpriteShape,
+    multi: bool,
+    hl_layer: ContainerVisual,
     content: SpriteVisual,
     /// The glass highlight under the hovered taskbar icon.
     hl: SpriteVisual,
     hl_geo: CompositionRoundedRectangleGeometry,
     hl_on: bool,
+    blooms: VecDeque<ContainerVisual>,
     surface: CompositionDrawingSurface,
     /// Equaliser bars shown on the closed island while music plays; animated
     /// by the compositor so the app does no per-frame work.
@@ -68,8 +201,12 @@ pub struct IslandVisual {
     content_after: Option<Vector3>,
     /// The island's size as last set.
     shape_size: Vector2,
-    /// How long its animations take next to the usual ones.
-    pace: f32,
+    motion: Motion,
+    anim1: [Animated; 5],
+    anim2: [Animated; 5],
+    lifted: f32,
+    pressed: bool,
+    shadow: Option<ShadowHost>,
 }
 
 fn color(c: Rgba) -> Color {
@@ -109,25 +246,52 @@ fn at_once3(c: &Compositor, v: Vector3) -> Result<Vector3KeyFrameAnimation> {
     Ok(a)
 }
 
-/// A spring's period, `pace` times the usual.
-fn period(pace: f32) -> TimeSpan {
-    TimeSpan { duration: (SPRING_PERIOD_100NS as f32 * pace) as i64 }
-}
-
-fn spring2(c: &windows::UI::Composition::Compositor, pace: f32, v: Vector2) -> Result<windows::UI::Composition::SpringVector2NaturalMotionAnimation> {
+fn spring2(
+    c: &Compositor,
+    s: Spring,
+    v: Vector2,
+    vel: Vector2,
+) -> Result<windows::UI::Composition::SpringVector2NaturalMotionAnimation> {
     let a = c.CreateSpringVector2Animation()?;
     a.SetFinalValue(&IReference::from(v))?;
-    a.SetDampingRatio(SPRING_DAMPING)?;
-    a.SetPeriod(period(pace))?;
+    a.SetInitialVelocity(vel)?;
+    a.SetDampingRatio(s.zeta)?;
+    a.SetPeriod(TimeSpan { duration: s.period_100ns() })?;
     Ok(a)
 }
 
-fn spring3(c: &windows::UI::Composition::Compositor, pace: f32, v: Vector3) -> Result<windows::UI::Composition::SpringVector3NaturalMotionAnimation> {
+fn spring3(
+    c: &Compositor,
+    s: Spring,
+    v: Vector3,
+    vel: Vector3,
+) -> Result<windows::UI::Composition::SpringVector3NaturalMotionAnimation> {
     let a = c.CreateSpringVector3Animation()?;
     a.SetFinalValue(&IReference::from(v))?;
-    a.SetDampingRatio(SPRING_DAMPING)?;
-    a.SetPeriod(period(pace))?;
+    a.SetInitialVelocity(vel)?;
+    a.SetDampingRatio(s.zeta)?;
+    a.SetPeriod(TimeSpan { duration: s.period_100ns() })?;
     Ok(a)
+}
+
+fn make_rim(c: &Compositor, target: &CompositionRoundedRectangleGeometry) -> Result<(ShapeVisual, CompositionSpriteShape)> {
+    let sv = c.CreateShapeVisual()?;
+    sv.SetRelativeSizeAdjustment(Vector2 { x: 1.0, y: 1.0 })?;
+    let geo = c.CreateRoundedRectangleGeometry()?;
+    let bind = |prop: &str, expr: &str| -> Result<()> {
+        let anim = c.CreateExpressionAnimationWithExpression(&HSTRING::from(expr))?;
+        anim.SetReferenceParameter(&HSTRING::from("g"), target)?;
+        geo.StartAnimation(&HSTRING::from(prop), &anim)
+    };
+    bind("Size", "Vector2(Max(g.Size.X - 1.0, 0.0), Max(g.Size.Y - 1.0, 0.0))")?;
+    bind("Offset", "Vector2(g.Offset.X + 0.5, g.Offset.Y + 0.5)")?;
+    bind("CornerRadius", "Vector2(Max(g.CornerRadius.X - 0.5, 0.0), Max(g.CornerRadius.Y - 0.5, 0.0))")?;
+    let base_geo: CompositionGeometry = geo.cast()?;
+    let shape = c.CreateSpriteShapeWithGeometry(&base_geo)?;
+    shape.SetStrokeThickness(1.0)?;
+    let comp_shape: CompositionShape = shape.clone().cast()?;
+    sv.Shapes()?.Append(&comp_shape)?;
+    Ok((sv, shape))
 }
 
 fn fade(c: &windows::UI::Composition::Compositor, pace: f32, to: f32, ms: i64) -> Result<windows::UI::Composition::ScalarKeyFrameAnimation> {
@@ -163,11 +327,28 @@ impl IslandVisual {
         island.SetClip(&clip)?;
         root.Children()?.InsertAtTop(&island)?;
 
+        let island2 = c.CreateContainerVisual()?;
+        let geometry2 = c.CreateRoundedRectangleGeometry()?;
+        let clip2 = c.CreateGeometricClipWithGeometry(&geometry2)?;
+        island2.SetClip(&clip2)?;
+        island2.SetIsVisible(false)?;
+        root.Children()?.InsertAtTop(&island2)?;
+
         let full = Vector2 { x: 1.0, y: 1.0 };
         let backdrop = c.CreateSpriteVisual()?;
         backdrop.SetRelativeSizeAdjustment(full)?;
         let tint = c.CreateSpriteVisual()?;
         tint.SetRelativeSizeAdjustment(full)?;
+        let backdrop2 = c.CreateSpriteVisual()?;
+        backdrop2.SetRelativeSizeAdjustment(full)?;
+        let tint2 = c.CreateSpriteVisual()?;
+        tint2.SetRelativeSizeAdjustment(full)?;
+        let (rim, rim_shape) = make_rim(c, &geometry)?;
+        let (rim2, rim_shape2) = make_rim(c, &geometry2)?;
+        let kids2 = island2.Children()?;
+        kids2.InsertAtTop(&backdrop2)?;
+        kids2.InsertAtTop(&tint2)?;
+        kids2.InsertAtTop(&rim2)?;
         let content = c.CreateSpriteVisual()?;
         let hl_layer = c.CreateContainerVisual()?;
         let hl = c.CreateSpriteVisual()?;
@@ -184,6 +365,7 @@ impl IslandVisual {
         kids.InsertAtTop(&tint)?;
         kids.InsertAtTop(&hl_layer)?;
         kids.InsertAtTop(&content)?;
+        kids.InsertAtTop(&rim)?;
         let bars = c.CreateContainerVisual()?;
         bars.SetIsVisible(false)?;
         kids.InsertAtTop(&bars)?;
@@ -213,10 +395,21 @@ impl IslandVisual {
             geometry,
             backdrop,
             tint,
+            rim,
+            rim_shape,
+            island2,
+            geometry2,
+            backdrop2,
+            tint2,
+            rim2,
+            rim_shape2,
+            multi: false,
+            hl_layer,
             content,
             hl,
             hl_geo,
             hl_on: false,
+            blooms: VecDeque::new(),
             surface,
             bars,
             bar_sprites: Vec::new(),
@@ -228,8 +421,34 @@ impl IslandVisual {
             content_from_island: false,
             content_after: None,
             shape_size: Vector2 { x: 0.0, y: 0.0 },
-            pace: 1.0,
+            motion: Motion::default(),
+            anim1: [Animated::new(0.0); 5],
+            anim2: [Animated::new(0.0); 5],
+            lifted: 0.0,
+            pressed: false,
+            shadow: None,
         })
+    }
+
+    /// Switches this visual into multi-island mode so `island` and `island2`
+    /// render independent glass capsules while `hl_layer` and `content` sit
+    /// above both in window coordinates.
+    pub fn enable_multi_island(&mut self) -> Result<()> {
+        if self.multi {
+            return Ok(());
+        }
+        self.multi = true;
+        self.content.StopAnimation(&HSTRING::from("Offset"))?;
+        self.hl_layer.StopAnimation(&HSTRING::from("Offset"))?;
+        self.content.SetOffset(Vector3::default())?;
+        self.hl_layer.SetOffset(Vector3::default())?;
+        let kids = self.island.Children()?;
+        kids.Remove(&self.hl_layer)?;
+        kids.Remove(&self.content)?;
+        let root_kids = self.root.Children()?;
+        root_kids.InsertAtTop(&self.hl_layer)?;
+        root_kids.InsertAtTop(&self.content)?;
+        Ok(())
     }
 
     /// Makes its animations take `pace` times as long (1 is the usual).
@@ -249,11 +468,69 @@ impl IslandVisual {
     }
 
     pub fn set_pace(&mut self, pace: f32) {
-        self.pace = pace.clamp(0.25, 4.0);
+        self.motion.pace = pace.clamp(0.25, 4.0);
+    }
+
+    pub fn set_motion_style(&mut self, style: MotionStyle) {
+        self.motion.style = style;
+    }
+
+    pub fn enable_shadow(&mut self, dev: &RenderDevice, scale: f32, theme: &Theme) -> Result<()> {
+        if self.shadow.is_some() {
+            return Ok(());
+        }
+        let dark = !is_light_theme(theme);
+        self.shadow = Some(ShadowHost::create(dev, scale, dark)?);
+        Ok(())
+    }
+
+    pub fn shadow_reach_px(&self) -> i32 {
+        self.shadow.as_ref().map_or(0, |s| s.reach.ceil() as i32)
+    }
+
+    pub fn sync_shadow(&mut self, main_rect: RectI, shadow_bounds: RectI, show: bool) -> Result<()> {
+        let Some(sh) = &mut self.shadow else { return Ok(()) };
+        sh.origin = (shadow_bounds.left, shadow_bounds.top);
+        sh.main_origin = (main_rect.left, main_rect.top);
+        sh.visible = show;
+        unsafe {
+            SetWindowPos(
+                sh.hwnd,
+                Some(HWND(self.hwnd as *mut _)),
+                shadow_bounds.left,
+                shadow_bounds.top,
+                shadow_bounds.width(),
+                shadow_bounds.height(),
+                SWP_NOACTIVATE | if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW },
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn refresh_shadow_theme(&mut self, dev: &RenderDevice, theme: &Theme) -> Result<()> {
+        if let Some(sh) = &mut self.shadow {
+            sh.set_theme(dev, !is_light_theme(theme))?;
+        }
+        Ok(())
     }
 
     pub fn set_theme(&mut self, t: &Theme) -> Result<()> {
         let c = &self.dev_compositor;
+        let light = is_light_theme(t);
+        let rim_brush = c.CreateLinearGradientBrush()?;
+        rim_brush.SetStartPoint(Vector2 { x: 0.0, y: 0.0 })?;
+        rim_brush.SetEndPoint(Vector2 { x: 0.0, y: 1.0 })?;
+        let (r_top, r_bot) = if light {
+            (Rgba(0xFF, 0xFF, 0xFF, 0xC0), Rgba(0x00, 0x00, 0x00, 0x22))
+        } else {
+            (Rgba(0xFF, 0xFF, 0xFF, 0x38), Rgba(0xFF, 0xFF, 0xFF, 0x10))
+        };
+        rim_brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, color(r_top))?)?;
+        rim_brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, color(r_bot))?)?;
+        let rim_comp: CompositionBrush = rim_brush.cast()?;
+        self.rim_shape.SetStrokeBrush(&rim_comp)?;
+        self.rim_shape2.SetStrokeBrush(&rim_comp)?;
+
         match t.backdrop {
             // Transparency effects off: Windows would paint the blur as a flat
             // colour, so show the desktop through a denser tint instead.
@@ -261,19 +538,42 @@ impl IslandVisual {
                 let tint: CompositionBrush = c.CreateColorBrushWithColor(color(super::glass_tint(t.tint, false)))?.cast()?;
                 self.backdrop.SetBrush(None::<&CompositionBrush>)?;
                 self.tint.SetBrush(&tint)?;
+                self.backdrop2.SetBrush(None::<&CompositionBrush>)?;
+                self.tint2.SetBrush(&tint)?;
                 self.shoulders.set_brushes(&tint, None)?;
             }
             Backdrop::Glass => {
                 let back: CompositionBrush = c.CreateHostBackdropBrush()?.cast()?;
-                let tint: CompositionBrush = c.CreateColorBrushWithColor(color(t.tint))?.cast()?;
+                let (top, bot) = if light {
+                    (
+                        Rgba(t.tint.0.saturating_add(4), t.tint.1.saturating_add(4), t.tint.2.saturating_add(4), t.tint.3),
+                        Rgba(t.tint.0.saturating_sub(8), t.tint.1.saturating_sub(8), t.tint.2.saturating_sub(6), t.tint.3.saturating_add(12).min(248)),
+                    )
+                } else {
+                    (
+                        Rgba(t.tint.0.saturating_add(8), t.tint.1.saturating_add(8), t.tint.2.saturating_add(10), t.tint.3),
+                        Rgba(t.tint.0.saturating_sub(5), t.tint.1.saturating_sub(5), t.tint.2.saturating_sub(4), t.tint.3.saturating_add(14).min(248)),
+                    )
+                };
+                let grad = c.CreateLinearGradientBrush()?;
+                grad.SetStartPoint(Vector2 { x: 0.0, y: 0.0 })?;
+                grad.SetEndPoint(Vector2 { x: 0.0, y: 1.0 })?;
+                grad.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, color(top))?)?;
+                grad.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, color(bot))?)?;
+                let tint: CompositionBrush = grad.cast()?;
+                let solid_tint: CompositionBrush = c.CreateColorBrushWithColor(color(t.tint))?.cast()?;
                 self.backdrop.SetBrush(&back)?;
                 self.tint.SetBrush(&tint)?;
-                self.shoulders.set_brushes(&back, Some(&tint))?;
+                self.backdrop2.SetBrush(&back)?;
+                self.tint2.SetBrush(&tint)?;
+                self.shoulders.set_brushes(&back, Some(&solid_tint))?;
             }
             Backdrop::Solid => {
                 let back: CompositionBrush = c.CreateColorBrushWithColor(color(t.tint))?.cast()?;
                 self.backdrop.SetBrush(&back)?;
                 self.tint.SetBrush(None::<&CompositionBrush>)?;
+                self.backdrop2.SetBrush(&back)?;
+                self.tint2.SetBrush(None::<&CompositionBrush>)?;
                 self.shoulders.set_brushes(&back, None)?;
             }
         }
@@ -282,6 +582,13 @@ impl IslandVisual {
 
     /// Shows or hides the whole island (fullscreen apps, tray "Pause").
     pub fn set_visible(&self, visible: bool) -> Result<()> {
+        if let Some(sh) = &self.shadow {
+            let show = visible && sh.visible;
+            let _ = sh.root.SetIsVisible(show);
+            unsafe {
+                let _ = ShowWindow(sh.hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+        }
         self.root.SetIsVisible(visible)
     }
 
@@ -297,8 +604,10 @@ impl IslandVisual {
         let (geo_off, geo_size) = body_clip(hang, size, radius, shoulder);
         let sh = if hang.is_some() { shoulder } else { 0.0 };
         self.shoulders.set_size(hang.unwrap_or(Edge::Top), sh)?;
+        self.rim.SetIsVisible(hang.is_none())?;
+        let growing = size.x * size.y >= self.shape_size.x * self.shape_size.y;
         if self.content_from_island {
-            let shrinks = animate && size.x * size.y < self.shape_size.x * self.shape_size.y;
+            let shrinks = animate && !growing;
             if shrinks {
                 self.content_after = Some(off3);
             } else {
@@ -307,8 +616,34 @@ impl IslandVisual {
             }
         }
         self.shape_size = size;
+        let now = Instant::now();
+        let sp = animate.then(|| if growing { self.motion.panel() } else { self.motion.retreat() });
+        let vx = self.anim1[0].go(now, offset.x, sp);
+        let vy = self.anim1[1].go(now, offset.y, sp);
+        let vw = self.anim1[2].go(now, size.x, sp);
+        let vh = self.anim1[3].go(now, size.y, sp);
+        let _vr = self.anim1[4].go(now, radius, sp);
+        let vel_off3 = Vector3 { x: vx, y: vy, z: 0.0 };
+        let vel_size = Vector2 { x: vw, y: vh };
         let c = &self.dev_compositor;
-        if !animate {
+
+        if let Some(sh_host) = &self.shadow {
+            sh_host.s1.SetIsVisible(hang.is_none())?;
+            if hang.is_none() {
+                let (sh_sz, sh_off) = sh_host.sprite_geom(size, offset);
+                if let Some(sp) = sp {
+                    sh_host.s1.StartAnimation(&HSTRING::from("Size"), &spring2(c, sp, sh_sz, vel_size)?)?;
+                    sh_host.s1.StartAnimation(&HSTRING::from("Offset"), &spring3(c, sp, sh_off, vel_off3)?)?;
+                } else {
+                    sh_host.s1.SetSize(sh_sz)?;
+                    sh_host.s1.SetOffset(sh_off)?;
+                    sh_host.s1.StartAnimation(&HSTRING::from("Size"), &at_once2(c, sh_sz)?)?;
+                    sh_host.s1.StartAnimation(&HSTRING::from("Offset"), &at_once3(c, sh_off)?)?;
+                }
+            }
+        }
+
+        let Some(sp) = sp else {
             self.island.SetSize(size)?;
             self.island.SetOffset(off3)?;
             self.geometry.SetSize(geo_size)?;
@@ -319,14 +654,14 @@ impl IslandVisual {
             self.geometry.StartAnimation(&HSTRING::from("Size"), &at_once2(c, geo_size)?)?;
             self.geometry.StartAnimation(&HSTRING::from("Offset"), &at_once2(c, geo_off)?)?;
             return self.geometry.StartAnimation(&HSTRING::from("CornerRadius"), &at_once2(c, r)?);
-        }
+        };
 
         let batch = c.CreateScopedBatch(CompositionBatchTypes::Animation)?;
-        self.island.StartAnimation(&HSTRING::from("Size"), &spring2(c, self.pace, size)?)?;
-        self.island.StartAnimation(&HSTRING::from("Offset"), &spring3(c, self.pace, off3)?)?;
-        self.geometry.StartAnimation(&HSTRING::from("Size"), &spring2(c, self.pace, geo_size)?)?;
-        self.geometry.StartAnimation(&HSTRING::from("Offset"), &spring2(c, self.pace, geo_off)?)?;
-        self.geometry.StartAnimation(&HSTRING::from("CornerRadius"), &spring2(c, self.pace, r)?)?;
+        self.island.StartAnimation(&HSTRING::from("Size"), &spring2(c, sp, size, vel_size)?)?;
+        self.island.StartAnimation(&HSTRING::from("Offset"), &spring3(c, sp, off3, vel_off3)?)?;
+        self.geometry.StartAnimation(&HSTRING::from("Size"), &spring2(c, sp, geo_size, vel_size)?)?;
+        self.geometry.StartAnimation(&HSTRING::from("Offset"), &spring2(c, sp, geo_off, Vector2::default())?)?;
+        self.geometry.StartAnimation(&HSTRING::from("CornerRadius"), &spring2(c, sp, r, Vector2::default())?)?;
         batch.End()?;
 
         let hwnd = self.hwnd;
@@ -339,6 +674,65 @@ impl IslandVisual {
         Ok(())
     }
 
+    /// Positions 1 or 2 independent floating glass islands in window px.
+    pub fn set_islands(&mut self, panes: &[(Vector2, Vector2, f32)], animate: bool) -> Result<()> {
+        let Some(&(size1, off1, rad1)) = panes.first() else { return Ok(()) };
+        self.set_shape(size1, off1, rad1, None, 0.0, animate)?;
+
+        let Some(&(size2, off2, rad2)) = panes.get(1) else {
+            if let Some(sh) = &self.shadow {
+                let _ = sh.s2.SetIsVisible(false);
+            }
+            return self.island2.SetIsVisible(false);
+        };
+        self.island2.SetIsVisible(true)?;
+        let off3 = Vector3 { x: off2.x, y: off2.y, z: 0.0 };
+        let r = Vector2 { x: rad2, y: rad2 };
+        let now = Instant::now();
+        let growing = size2.x >= self.anim2[2].at(now).0;
+        let sp = animate.then(|| if growing { self.motion.panel() } else { self.motion.retreat() });
+        let vx = self.anim2[0].go(now, off2.x, sp);
+        let vy = self.anim2[1].go(now, off2.y, sp);
+        let vw = self.anim2[2].go(now, size2.x, sp);
+        let vh = self.anim2[3].go(now, size2.y, sp);
+        let _vr = self.anim2[4].go(now, rad2, sp);
+        let vel_off3 = Vector3 { x: vx, y: vy, z: 0.0 };
+        let vel_size = Vector2 { x: vw, y: vh };
+        let c = &self.dev_compositor;
+
+        if let Some(sh_host) = &self.shadow {
+            sh_host.s2.SetIsVisible(true)?;
+            let (sh_sz, sh_off) = sh_host.sprite_geom(size2, off2);
+            if let Some(sp) = sp {
+                sh_host.s2.StartAnimation(&HSTRING::from("Size"), &spring2(c, sp, sh_sz, vel_size)?)?;
+                sh_host.s2.StartAnimation(&HSTRING::from("Offset"), &spring3(c, sp, sh_off, vel_off3)?)?;
+            } else {
+                sh_host.s2.SetSize(sh_sz)?;
+                sh_host.s2.SetOffset(sh_off)?;
+                sh_host.s2.StartAnimation(&HSTRING::from("Size"), &at_once2(c, sh_sz)?)?;
+                sh_host.s2.StartAnimation(&HSTRING::from("Offset"), &at_once3(c, sh_off)?)?;
+            }
+        }
+
+        let Some(sp) = sp else {
+            self.island2.SetSize(size2)?;
+            self.island2.SetOffset(off3)?;
+            self.geometry2.SetSize(size2)?;
+            self.geometry2.SetOffset(Vector2::default())?;
+            self.geometry2.SetCornerRadius(r)?;
+            self.island2.StartAnimation(&HSTRING::from("Size"), &at_once2(c, size2)?)?;
+            self.island2.StartAnimation(&HSTRING::from("Offset"), &at_once3(c, off3)?)?;
+            self.geometry2.StartAnimation(&HSTRING::from("Size"), &at_once2(c, size2)?)?;
+            self.geometry2.StartAnimation(&HSTRING::from("Offset"), &at_once2(c, Vector2::default())?)?;
+            return self.geometry2.StartAnimation(&HSTRING::from("CornerRadius"), &at_once2(c, r)?);
+        };
+        self.island2.StartAnimation(&HSTRING::from("Size"), &spring2(c, sp, size2, vel_size)?)?;
+        self.island2.StartAnimation(&HSTRING::from("Offset"), &spring3(c, sp, off3, vel_off3)?)?;
+        self.geometry2.StartAnimation(&HSTRING::from("Size"), &spring2(c, sp, size2, vel_size)?)?;
+        self.geometry2.StartAnimation(&HSTRING::from("Offset"), &at_once2(c, Vector2::default())?)?;
+        self.geometry2.StartAnimation(&HSTRING::from("CornerRadius"), &spring2(c, sp, r, Vector2::default())?)
+    }
+
     /// Moves the hover highlight to `r` (physical px, window coordinates),
     /// gliding there with the island's spring if it is already showing;
     /// `None` fades it out.
@@ -347,7 +741,7 @@ impl IslandVisual {
         let Some(r) = r else {
             if self.hl_on {
                 self.hl_on = false;
-                self.hl.StartAnimation(&HSTRING::from("Opacity"), &fade(c, self.pace, 0.0, HIGHLIGHT_FADE_MS)?)?;
+                self.hl.StartAnimation(&HSTRING::from("Opacity"), &fade(c, self.motion.pace, 0.0, HIGHLIGHT_FADE_MS)?)?;
             }
             return Ok(());
         };
@@ -355,18 +749,115 @@ impl IslandVisual {
         self.hl_geo.SetCornerRadius(Vector2 { x: radius, y: radius })?;
         let off = Vector3 { x: r.x, y: r.y, z: 0.0 };
         let size = Vector2 { x: r.w, y: r.h };
+        let sp = self.motion.follow();
         if self.hl_on {
-            self.hl.StartAnimation(&HSTRING::from("Offset"), &spring3(c, self.pace, off)?)?;
-            self.hl.StartAnimation(&HSTRING::from("Size"), &spring2(c, self.pace, size)?)?;
+            self.hl.StartAnimation(&HSTRING::from("Offset"), &spring3(c, sp, off, Vector3::default())?)?;
+            self.hl.StartAnimation(&HSTRING::from("Size"), &spring2(c, sp, size, Vector2::default())?)?;
         } else {
             self.hl.SetOffset(off)?;
             self.hl.SetSize(size)?;
             self.hl.StartAnimation(&HSTRING::from("Offset"), &at_once3(c, off)?)?;
             self.hl.StartAnimation(&HSTRING::from("Size"), &at_once2(c, size)?)?;
-            self.hl.StartAnimation(&HSTRING::from("Opacity"), &fade(c, self.pace, 1.0, HIGHLIGHT_FADE_MS)?)?;
+            self.hl.StartAnimation(&HSTRING::from("Opacity"), &fade(c, self.motion.pace, 1.0, HIGHLIGHT_FADE_MS)?)?;
             self.hl_on = true;
         }
         Ok(())
+    }
+
+    /// Radial light spreading from a click inside `rect_px` (window px).
+    pub fn bloom(&mut self, rect_px: RectF, radius_px: f32, at_px: (f32, f32), col: Rgba) -> Result<()> {
+        if rect_px.w <= 2.0 || rect_px.h <= 2.0 {
+            return Ok(());
+        }
+        let c = &self.dev_compositor;
+        let spot = c.CreateContainerVisual()?;
+        spot.SetOffset(Vector3 { x: rect_px.x, y: rect_px.y, z: 0.0 })?;
+        spot.SetSize(Vector2 { x: rect_px.w, y: rect_px.h })?;
+        let geo = c.CreateRoundedRectangleGeometry()?;
+        geo.SetSize(Vector2 { x: rect_px.w, y: rect_px.h })?;
+        let q = radius_px.min(rect_px.w / 2.0).min(rect_px.h / 2.0);
+        geo.SetCornerRadius(Vector2 { x: q, y: q })?;
+        spot.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
+
+        let (lx, ly) = ((at_px.0 - rect_px.x).clamp(0.0, rect_px.w), (at_px.1 - rect_px.y).clamp(0.0, rect_px.h));
+        let reach = lx.max(rect_px.w - lx).hypot(ly.max(rect_px.h - ly)) * 1.35;
+        let v = c.CreateSpriteVisual()?;
+        v.SetSize(Vector2 { x: reach * 2.0, y: reach * 2.0 })?;
+        v.SetOffset(Vector3 { x: lx - reach, y: ly - reach, z: 0.0 })?;
+        v.SetCenterPoint(Vector3 { x: reach, y: reach, z: 0.0 })?;
+        let grad = c.CreateRadialGradientBrush()?;
+        grad.SetEllipseCenter(Vector2 { x: 0.5, y: 0.5 })?;
+        grad.SetEllipseRadius(Vector2 { x: 0.5, y: 0.5 })?;
+        let stops = grad.ColorStops()?;
+        stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, color(col))?)?;
+        stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.55, color(Rgba(col.0, col.1, col.2, col.3 / 3)))?)?;
+        stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, color(Rgba(col.0, col.1, col.2, 0)))?)?;
+        v.SetBrush(&grad)?;
+        spot.Children()?.InsertAtTop(&v)?;
+
+        let ms = self.motion.bloom_ms();
+        let dur = TimeSpan { duration: ms * 10_000 };
+        let ease = c.CreateCubicBezierEasingFunction(Vector2 { x: 0.16, y: 1.0 }, Vector2 { x: 0.3, y: 1.0 })?;
+        let sc = c.CreateVector3KeyFrameAnimation()?;
+        sc.InsertKeyFrame(0.0, Vector3 { x: 0.12, y: 0.12, z: 1.0 })?;
+        sc.InsertKeyFrameWithEasingFunction(1.0, Vector3 { x: 1.0, y: 1.0, z: 1.0 }, &ease)?;
+        sc.SetDuration(dur)?;
+        v.StartAnimation(&HSTRING::from("Scale"), &sc)?;
+
+        let op = c.CreateScalarKeyFrameAnimation()?;
+        for (t, val) in [(0.0_f32, 0.7_f32), (0.15, 1.0), (0.4, 0.75), (1.0, 0.0)] {
+            op.InsertKeyFrame(t, val)?;
+        }
+        op.SetDuration(dur)?;
+        v.StartAnimation(&HSTRING::from("Opacity"), &op)?;
+
+        let kids = self.hl_layer.Children()?;
+        kids.InsertAtTop(&spot)?;
+        self.blooms.push_back(spot);
+        while self.blooms.len() > 3 {
+            if let Some(old) = self.blooms.pop_front() {
+                let _ = kids.Remove(&old);
+            }
+        }
+        Ok(())
+    }
+
+    /// Subtle lift along Y when hovered (px).
+    pub fn lift(&mut self, dy_px: f32) -> Result<()> {
+        if (self.lifted - dy_px).abs() < 0.1 {
+            return Ok(());
+        }
+        self.lifted = dy_px;
+        let c = &self.dev_compositor;
+        let sp = self.motion.follow();
+        let to = Vector3 { x: 0.0, y: dy_px, z: 0.0 };
+        if let Some(sh) = &self.shadow {
+            let _ = sh.root.StartAnimation(&HSTRING::from("Offset"), &spring3(c, sp, to, Vector3::default())?);
+        }
+        self.root.StartAnimation(&HSTRING::from("Offset"), &spring3(c, sp, to, Vector3::default())?)
+    }
+
+    /// Subtle tactile press squash toward `center_px`.
+    pub fn press(&mut self, down: bool, center_px: Vector2) -> Result<()> {
+        if self.pressed == down {
+            return Ok(());
+        }
+        self.pressed = down;
+        let c = &self.dev_compositor;
+        let sp = if down { self.motion.feedback() } else { self.motion.bounce() };
+        let s = if down { 0.975 } else { 1.0 };
+        let target = Vector3 { x: s, y: s, z: 1.0 };
+        let cp = Vector3 { x: center_px.x, y: center_px.y, z: 0.0 };
+        self.root.SetCenterPoint(cp)?;
+        if let Some(sh) = &self.shadow {
+            let _ = sh.root.SetCenterPoint(Vector3 {
+                x: center_px.x + (sh.main_origin.0 - sh.origin.0) as f32,
+                y: center_px.y + (sh.main_origin.1 - sh.origin.1) as f32,
+                z: 0.0,
+            });
+            let _ = sh.root.StartAnimation(&HSTRING::from("Scale"), &spring3(c, sp, target, Vector3::default())?);
+        }
+        self.root.StartAnimation(&HSTRING::from("Scale"), &spring3(c, sp, target, Vector3::default())?)
     }
 
     /// Springs the whole visual to `by` px from its place, fading to
@@ -375,9 +866,14 @@ impl IslandVisual {
     pub fn slide(&self, by: Vector2, opacity: f32, notify: bool) -> Result<()> {
         let c = &self.dev_compositor;
         let to = Vector3 { x: by.x, y: by.y, z: 0.0 };
+        let sp = if opacity > 0.5 { self.motion.panel() } else { self.motion.retreat() };
+        if let Some(sh) = &self.shadow {
+            let _ = sh.root.StartAnimation(&HSTRING::from("Offset"), &spring3(c, sp, to, Vector3::default())?);
+            let _ = sh.root.StartAnimation(&HSTRING::from("Opacity"), &fade(c, self.motion.pace, opacity, SLIDE_FADE_MS)?);
+        }
         let batch = c.CreateScopedBatch(CompositionBatchTypes::Animation)?;
-        self.root.StartAnimation(&HSTRING::from("Offset"), &spring3(c, self.pace, to)?)?;
-        self.root.StartAnimation(&HSTRING::from("Opacity"), &fade(c, self.pace, opacity, SLIDE_FADE_MS)?)?;
+        self.root.StartAnimation(&HSTRING::from("Offset"), &spring3(c, sp, to, Vector3::default())?)?;
+        self.root.StartAnimation(&HSTRING::from("Opacity"), &fade(c, self.motion.pace, opacity, SLIDE_FADE_MS)?)?;
         batch.End()?;
         if notify {
             let hwnd = self.hwnd;
@@ -401,11 +897,28 @@ impl IslandVisual {
         if open {
             self.root.SetOpacity(0.0)?;
             self.root.SetScale(small)?;
-            self.root.StartAnimation(&HSTRING::from("Scale"), &spring3(c, self.pace, Vector3 { x: 1.0, y: 1.0, z: 1.0 })?)?;
-            self.root.StartAnimation(&HSTRING::from("Opacity"), &fade(c, self.pace, 1.0, POP_IN_MS)?)
+            let sp = self.motion.panel();
+            if let Some(sh) = &self.shadow {
+                let _ = sh.root.SetCenterPoint(Vector3 {
+                    x: origin.x + (sh.main_origin.0 - sh.origin.0) as f32,
+                    y: origin.y + (sh.main_origin.1 - sh.origin.1) as f32,
+                    z: 0.0,
+                });
+                let _ = sh.root.SetOpacity(0.0);
+                let _ = sh.root.SetScale(small);
+                let _ = sh.root.StartAnimation(&HSTRING::from("Scale"), &spring3(c, sp, Vector3 { x: 1.0, y: 1.0, z: 1.0 }, Vector3::default())?);
+                let _ = sh.root.StartAnimation(&HSTRING::from("Opacity"), &fade(c, self.motion.pace, 1.0, POP_IN_MS)?);
+            }
+            self.root.StartAnimation(&HSTRING::from("Scale"), &spring3(c, sp, Vector3 { x: 1.0, y: 1.0, z: 1.0 }, Vector3::default())?)?;
+            self.root.StartAnimation(&HSTRING::from("Opacity"), &fade(c, self.motion.pace, 1.0, POP_IN_MS)?)
         } else {
-            self.root.StartAnimation(&HSTRING::from("Scale"), &spring3(c, self.pace, small)?)?;
-            self.root.StartAnimation(&HSTRING::from("Opacity"), &fade(c, self.pace, 0.0, POP_OUT_MS)?)
+            let sp = self.motion.retreat();
+            if let Some(sh) = &self.shadow {
+                let _ = sh.root.StartAnimation(&HSTRING::from("Scale"), &spring3(c, sp, small, Vector3::default())?);
+                let _ = sh.root.StartAnimation(&HSTRING::from("Opacity"), &fade(c, self.motion.pace, 0.0, POP_OUT_MS)?);
+            }
+            self.root.StartAnimation(&HSTRING::from("Scale"), &spring3(c, sp, small, Vector3::default())?)?;
+            self.root.StartAnimation(&HSTRING::from("Opacity"), &fade(c, self.motion.pace, 0.0, POP_OUT_MS)?)
         }
     }
 
@@ -479,6 +992,16 @@ impl IslandVisual {
 
     pub fn content_surface(&self) -> &CompositionDrawingSurface {
         &self.surface
+    }
+}
+
+impl Drop for IslandVisual {
+    fn drop(&mut self) {
+        if let Some(sh) = self.shadow.take() {
+            unsafe {
+                let _ = DestroyWindow(sh.hwnd);
+            }
+        }
     }
 }
 

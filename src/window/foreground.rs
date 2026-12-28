@@ -11,8 +11,10 @@
 //! Each relevant event posts `WM_APP_FOREGROUND`; the app re-evaluates then.
 
 use std::cell::Cell;
+use std::mem::size_of;
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromRect, MonitorFromWindow};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -44,25 +46,36 @@ pub struct AppWindow {
     pub zoomed: bool,
 }
 
-/// (fullscreen, maximized) for a screen showing `windows`, front one first.
+/// (fullscreen, overlapped) for a screen showing `windows`, front one first.
 /// Only apps count: Start, Windows' key popups, menus and our own windows
-/// come and go over a maximised window without uncovering it.
-pub fn screen_state(windows: &[AppWindow], screen: RectI) -> (bool, bool) {
+/// come and go over a window without uncovering it.
+pub fn screen_state(windows: &[AppWindow], screen: RectI, zone: RectI) -> (bool, bool) {
     // A maximized window can cover the whole monitor when no taskbar holds
     // any of it; that is "maximized", not "fullscreen".
     let fills = |w: &AppWindow| !w.zoomed && is_fullscreen(w.rect, screen, &w.class);
     // What is behind the desktop can't be seen.
     let windows = windows.split(|w| is_desktop(&w.class)).next().unwrap_or_default();
-    (windows.first().is_some_and(fills), windows.iter().any(|w| w.zoomed || fills(w)))
+    let overlapped = windows.iter().any(|w| w.zoomed || fills(w) || w.rect.intersects(zone));
+    (windows.first().is_some_and(fills), overlapped)
+}
+
+fn window_rect(hwnd: HWND) -> Option<RectI> {
+    let mut r = RECT::default();
+    let dwm = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, (&raw mut r).cast(), size_of::<RECT>() as u32) };
+    if dwm.is_err() && unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
+        return None;
+    }
+    Some(RectI { left: r.left, top: r.top, right: r.right, bottom: r.bottom })
 }
 
 /// The app windows on the screen at `screen` that can matter to
-/// `screen_state`: the front one, every one covering the screen, and the
-/// desktop.
-pub fn app_windows(screen: RectI) -> Vec<AppWindow> {
+/// `screen_state`: the front one, every one covering the screen or
+/// intersecting `zone`, and the desktop.
+pub fn app_windows(screen: RectI, zone: RectI) -> Vec<AppWindow> {
     struct Walk {
         monitor: HMONITOR,
         screen: RectI,
+        zone: RectI,
         found: Vec<AppWindow>,
     }
     unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
@@ -76,13 +89,11 @@ pub fn app_windows(screen: RectI) -> Vec<AppWindow> {
             if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != walk.monitor && !is_desktop(&class_of(hwnd)) {
                 return BOOL(1);
             }
-            let mut r = RECT::default();
-            if GetWindowRect(hwnd, &mut r).is_err() {
+            let Some(rect) = window_rect(hwnd) else {
                 return BOOL(1);
-            }
-            let rect = RectI { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+            };
             let zoomed = IsZoomed(hwnd).as_bool();
-            if !walk.found.is_empty() && !zoomed && !is_fullscreen(rect, walk.screen, "") {
+            if !walk.found.is_empty() && !zoomed && !rect.intersects(walk.zone) && !is_fullscreen(rect, walk.screen, "") {
                 return BOOL(1);
             }
             let f = facts(hwnd);
@@ -94,7 +105,7 @@ pub fn app_windows(screen: RectI) -> Vec<AppWindow> {
         BOOL(1)
     }
     let r = RECT { left: screen.left, top: screen.top, right: screen.right, bottom: screen.bottom };
-    let mut walk = Walk { monitor: unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) }, screen, found: Vec::new() };
+    let mut walk = Walk { monitor: unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) }, screen, zone, found: Vec::new() };
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut walk as *mut Walk as isize));
     }
@@ -204,6 +215,7 @@ mod tests {
     use super::*;
 
     const SCREEN: RectI = RectI { left: 0, top: 0, right: 1920, bottom: 1080 };
+    const ZONE: RectI = RectI { left: 850, top: 0, right: 1070, bottom: 48 };
 
     fn app(rect: RectI, zoomed: bool) -> AppWindow {
         AppWindow { rect, class: "App".into(), zoomed }
@@ -213,18 +225,18 @@ mod tests {
     fn a_small_window_in_front_does_not_uncover_a_maximised_one() {
         let max = app(RectI { left: -8, top: -8, right: 1928, bottom: 1088 }, true);
         let small = app(RectI { left: 400, top: 200, right: 900, bottom: 600 }, false);
-        assert_eq!(screen_state(&[max.clone()], SCREEN), (false, true));
-        assert_eq!(screen_state(&[small.clone(), max], SCREEN), (false, true));
-        assert_eq!(screen_state(&[small], SCREEN), (false, false));
-        assert_eq!(screen_state(&[], SCREEN), (false, false));
+        assert_eq!(screen_state(&[max.clone()], SCREEN, ZONE), (false, true));
+        assert_eq!(screen_state(&[small.clone(), max], SCREEN, ZONE), (false, true));
+        assert_eq!(screen_state(&[small], SCREEN, ZONE), (false, false));
+        assert_eq!(screen_state(&[], SCREEN, ZONE), (false, false));
     }
 
     #[test]
     fn only_the_app_in_front_is_fullscreen() {
         let full = app(SCREEN, false);
         let small = app(RectI { left: 400, top: 200, right: 900, bottom: 600 }, false);
-        assert_eq!(screen_state(&[full.clone(), small.clone()], SCREEN), (true, true));
-        assert_eq!(screen_state(&[small, full], SCREEN), (false, true));
+        assert_eq!(screen_state(&[full.clone(), small.clone()], SCREEN, ZONE), (true, true));
+        assert_eq!(screen_state(&[small, full], SCREEN, ZONE), (false, true));
     }
 
     #[test]
@@ -233,8 +245,21 @@ mod tests {
         let desktop = AppWindow { class: "Progman".into(), ..app(SCREEN, false) };
         let full = app(SCREEN, false);
         let max = app(SCREEN, true);
-        assert_eq!(screen_state(&[desktop.clone(), full.clone(), max.clone()], SCREEN), (false, false));
-        assert_eq!(screen_state(&[full, desktop.clone()], SCREEN), (true, true));
-        assert_eq!(screen_state(&[max, desktop], SCREEN), (false, true));
+        assert_eq!(screen_state(&[desktop.clone(), full.clone(), max.clone()], SCREEN, ZONE), (false, false));
+        assert_eq!(screen_state(&[full, desktop.clone()], SCREEN, ZONE), (true, true));
+        assert_eq!(screen_state(&[max, desktop], SCREEN, ZONE), (false, true));
+    }
+
+    #[test]
+    fn non_zoomed_window_overlapping_island_zone_triggers_dodge() {
+        let snapped_left = app(RectI { left: 0, top: 0, right: 960, bottom: 1040 }, false);
+        let top_narrow = app(RectI { left: 900, top: 20, right: 1400, bottom: 600 }, false);
+        let front_away = app(RectI { left: 100, top: 200, right: 500, bottom: 700 }, false);
+        let clear_side = app(RectI { left: 0, top: 0, right: 800, bottom: 1040 }, false);
+        let clear_below = app(RectI { left: 600, top: 60, right: 1300, bottom: 700 }, false);
+
+        assert_eq!(screen_state(&[snapped_left], SCREEN, ZONE), (false, true));
+        assert_eq!(screen_state(&[front_away, top_narrow], SCREEN, ZONE), (false, true));
+        assert_eq!(screen_state(&[clear_side, clear_below], SCREEN, ZONE), (false, false));
     }
 }

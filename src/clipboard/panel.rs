@@ -9,6 +9,9 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::System::Ole::DROPEFFECT_COPY;
 use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LEFT, VK_P, VK_RETURN, VK_RIGHT, VK_TAB,
+};
 
 use super::dragout::{self, DragPayload};
 use super::imaging;
@@ -53,11 +56,11 @@ const GLYPH_EMPTY: char = '\u{E77F}';
 const GLYPH_LOCK: char = '\u{E72E}';
 
 const TABS: [(&str, Option<ClipKind>); 5] = [
-    ("All", None),
-    ("Text", Some(ClipKind::Text)),
-    ("Links", Some(ClipKind::Link)),
-    ("Images", Some(ClipKind::Image)),
-    ("Files", Some(ClipKind::Files)),
+    ("Tất cả", None),
+    ("Chữ", Some(ClipKind::Text)),
+    ("Liên kết", Some(ClipKind::Link)),
+    ("Ảnh", Some(ClipKind::Image)),
+    ("Tệp", Some(ClipKind::Files)),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,10 +79,10 @@ pub enum ClipAction {
 pub fn relative_time(now_ms: i64, at_ms: i64) -> String {
     let s = (now_ms - at_ms).max(0) / 1000;
     match s {
-        0..60 => "now".into(),
-        60..3600 => format!("{}m", s / 60),
-        3600..86_400 => format!("{}h", s / 3600),
-        _ => format!("{}d", s / 86_400),
+        0..60 => "vừa xong".into(),
+        60..3600 => format!("{}p", s / 60),
+        3600..86_400 => format!("{}g", s / 3600),
+        _ => format!("{}n", s / 86_400),
     }
 }
 
@@ -130,6 +133,9 @@ pub struct ClipPanel {
     search: Field,
     paused: bool,
     scroll: f32,
+    selected: usize,
+    paste_target: Option<isize>,
+    strip_w: f32,
     thumbs: HashMap<u64, ID2D1Bitmap1>,
     dirty: bool,
     last_save: u64,
@@ -150,6 +156,9 @@ impl ClipPanel {
             search: Field::default(),
             paused: false,
             scroll: 0.0,
+            selected: 0,
+            paste_target: None,
+            strip_w: 500.0,
             thumbs: HashMap::new(),
             dirty: false,
             last_save: 0,
@@ -311,7 +320,7 @@ impl ClipPanel {
         let theme = p.theme.clone();
         let mut x = r.x;
         for (label, kind) in TABS {
-            let w = 12.0 + label.len() as f32 * 6.6;
+            let w = 12.0 + label.chars().count() as f32 * 6.6;
             let pill = RectF { x, y: r.y, w, h: r.h };
             let on = self.tab == kind;
             if on {
@@ -332,10 +341,10 @@ impl ClipPanel {
         let right = r.x + r.w;
         let armed = clear_confirmed(self.clear_armed, tick_ms());
         let clear = if armed {
-            let c = RectF { x: right - 104.0, y: r.y, w: 104.0, h: r.h };
+            let c = RectF { x: right - 108.0, y: r.y, w: 108.0, h: r.h };
             p.round_rect(c, r.h / 2.0, faint(DANGER, 0x33));
             let st = TextStyle { size: 11.0, weight: 600, color: DANGER, align: Align::Center, ..TextStyle::default() };
-            p.text("Clear unpinned?", c, &st);
+            p.text("Xóa mục chưa ghim?", c, &st);
             c
         } else {
             let c = RectF { x: right - 24.0, y: r.y, w: 24.0, h: r.h };
@@ -351,17 +360,20 @@ impl ClipPanel {
         p.round_rect(search, r.h / 2.0, faint(theme.text, if self.search.active() { 0x24 } else { 0x14 }));
         p.icon(GLYPH_SEARCH, RectF { x: search.x + 6.0, w: 18.0, ..search }, 11.0, theme.subtext);
         let field = RectF { x: search.x + 26.0, w: search.w - 32.0, ..search };
-        self.search.draw(p, field, "Search", 12.0);
+        self.search.draw(p, field, "Tìm kiếm", 12.0);
         hits.push(HitRegion { rect: search, action: Action::Clip(ClipAction::FocusSearch), drag: false });
         if self.paused {
             let note = RectF { x: x + 6.0, w: search.x - x - 12.0, ..r };
-            p.text("Paused", note, &TextStyle { size: 11.0, weight: 600, color: theme.accent, ..TextStyle::default() });
+            p.text("Đã tạm dừng", note, &TextStyle { size: 11.0, weight: 600, color: theme.accent, ..TextStyle::default() });
         }
     }
 
-    fn draw_card(&self, p: &mut Painter, r: RectF, it: &ClipItem, now: i64, hits: &mut Vec<HitRegion>) {
+    fn draw_card(&self, p: &mut Painter, r: RectF, it: &ClipItem, now: i64, selected: bool, hits: &mut Vec<HitRegion>) {
         let theme = p.theme.clone();
-        p.round_rect(r, CARD_R, faint(theme.text, 0x12));
+        p.glass_card(r, CARD_R);
+        if selected {
+            p.stroke_round_rect(r, CARD_R, 1.5, theme.accent);
+        }
         let body = RectF { x: r.x + 10.0, y: r.y + 10.0, w: r.w - 20.0, h: r.h - FOOT_H - 12.0 };
         hits.push(HitRegion { rect: RectF { h: r.h - FOOT_H, ..r }, action: Action::Clip(ClipAction::Copy(it.id)), drag: false });
         match it.kind {
@@ -374,7 +386,7 @@ impl ClipPanel {
                 let dots = TextStyle { size: 16.0, weight: 700, color: theme.text, ..TextStyle::default() };
                 p.text(&"\u{2022}".repeat(8), RectF { y: body.y + 28.0, h: 22.0, ..body }, &dots);
                 let st = TextStyle { size: 11.0, color: theme.subtext, ellipsis: false, ..TextStyle::default() };
-                p.text("Hidden (password). Click to copy it again.", RectF { y: body.y + 54.0, h: body.h - 54.0, ..body }, &st);
+                p.text("Đã ẩn (mật khẩu). Bấm để chép lại.", RectF { y: body.y + 54.0, h: body.h - 54.0, ..body }, &st);
             }
             ClipKind::Text => {
                 let st = TextStyle { size: 12.0, color: theme.text, ellipsis: false, ..TextStyle::default() };
@@ -399,7 +411,7 @@ impl ClipPanel {
                 let name = TextStyle { size: 12.0, weight: 600, color: theme.text, ellipsis: false, ..TextStyle::default() };
                 p.text(first, RectF { y: body.y + 38.0, h: 34.0, ..body }, &name);
                 if it.files.len() > 1 {
-                    let more = format!("+{} more", it.files.len() - 1);
+                    let more = format!("+{} tệp nữa", it.files.len() - 1);
                     let st = TextStyle { size: 11.0, color: theme.subtext, ..TextStyle::default() };
                     p.text(&more, RectF { y: body.y + 74.0, h: 16.0, ..body }, &st);
                 }
@@ -430,9 +442,9 @@ impl ClipPanel {
         let mid = r.y + r.h / 2.0;
         p.icon(GLYPH_EMPTY, RectF { y: mid - 46.0, h: 30.0, ..r }, 22.0, theme.subtext);
         let (title, sub) = if self.search.text.is_empty() {
-            ("Nothing copied yet", "Copy text, links, pictures or files and they show up here")
+            ("Chưa có gì được sao chép", "Chép văn bản, liên kết, ảnh hoặc tệp để hiện tại đây")
         } else {
-            ("No matches", "Try another word, or another tab")
+            ("Không tìm thấy", "Thử từ khóa khác hoặc chuyển sang mục khác")
         };
         let t = TextStyle { size: 14.0, weight: 700, color: theme.text, align: Align::Center, ..TextStyle::default() };
         p.text(title, RectF { y: mid - 10.0, h: 20.0, ..r }, &t);
@@ -456,18 +468,33 @@ impl Panel for ClipPanel {
     fn on_close(&mut self, _ctx: &mut Ctx) {
         self.search.release();
         self.clear_armed = None;
+        self.paste_target = None;
+        self.thumbs.clear();
         self.save(true);
+    }
+
+    fn set_paste_target(&mut self, hwnd: isize) {
+        self.paste_target = (hwnd != 0).then_some(hwnd);
+        self.selected = 0;
+        self.scroll = 0.0;
+    }
+
+    fn keep_activatable(&self) -> bool {
+        true
     }
 
     fn draw(&mut self, p: &mut Painter, area: RectF, hits: &mut Vec<HitRegion>) {
         let head = RectF { h: HEAD_H, ..area };
         self.draw_head(p, head, hits);
         let strip = RectF { y: area.y + HEAD_H + 10.0, h: area.h - HEAD_H - 12.0, ..area };
+        self.strip_w = strip.w;
         let shown: Vec<ClipItem> = self.store.search(&self.search.text, self.tab).into_iter().cloned().collect();
         if shown.is_empty() {
+            self.selected = 0;
             self.draw_empty(p, strip);
             return;
         }
+        self.selected = self.selected.min(shown.len() - 1);
         self.scroll = clamp_scroll(self.scroll, shown.len(), CARD_W, CARD_GAP, strip.w);
         let now = now_unix_ms();
         p.push_clip(strip);
@@ -476,7 +503,7 @@ impl Panel for ClipPanel {
             if x + CARD_W < strip.x || x > strip.x + strip.w {
                 continue;
             }
-            self.draw_card(p, RectF { x, w: CARD_W, ..strip }, it, now, hits);
+            self.draw_card(p, RectF { x, w: CARD_W, ..strip }, it, now, i == self.selected, hits);
         }
         p.pop_clip();
         // Cards cut off at the edges must not take clicks outside the strip.
@@ -488,16 +515,20 @@ impl Panel for ClipPanel {
         match a {
             ClipAction::Tab(k) => {
                 self.tab = *k;
+                self.selected = 0;
                 self.scroll = 0.0;
             }
             ClipAction::FocusSearch => self.search.focus(ctx.hwnd),
             ClipAction::Copy(id) => {
                 self.search.release();
                 if self.copy_back(*id, ctx.hwnd) {
+                    let target = self.paste_target.map(|h| HWND(h as *mut _));
                     let (fg, class) = watch::foreground();
-                    if watch::should_paste(ctx.cfg.clipboard.paste_on_click, class.as_deref(), fg == ctx.hwnd) {
-                        watch::send_paste();
+                    let can_paste = target.is_some() || watch::should_paste(ctx.cfg.clipboard.paste_on_click, class.as_deref(), fg == ctx.hwnd);
+                    if ctx.cfg.clipboard.paste_on_click && can_paste {
+                        watch::send_paste_when_released(target, ctx.hwnd);
                     }
+                    ctx.tx.send(AppEvent::CloseIsland);
                 }
             }
             ClipAction::Pin(id, on) => {
@@ -563,6 +594,110 @@ impl Panel for ClipPanel {
         true
     }
 
+    fn on_ime_comp(&mut self, s: &str, _ctx: &mut Ctx) -> bool {
+        if !self.search.active() {
+            return false;
+        }
+        self.search.on_ime_comp(s);
+        true
+    }
+
+    fn on_ime_commit(&mut self, s: &str, _ctx: &mut Ctx) -> bool {
+        if !self.search.active() {
+            return false;
+        }
+        self.search.on_ime_commit(s);
+        self.scroll = 0.0;
+        true
+    }
+
+    fn edit_state(&self) -> Option<(&str, usize, usize)> {
+        self.search.active().then(|| {
+            let len = self.search.text.len();
+            (self.search.text.as_str(), len, len)
+        })
+    }
+
+    fn sync_edit(&mut self, text: &str, _start: usize, _end: usize, _ctx: &mut Ctx) -> bool {
+        if !self.search.active() {
+            return false;
+        }
+        self.search.text = text.replace('\n', "");
+        self.selected = 0;
+        self.scroll = 0.0;
+        true
+    }
+
+    fn on_key(&mut self, key: VIRTUAL_KEY, ctx: &mut Ctx) -> bool {
+        let ctrl = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0 };
+        let shown: Vec<ClipItem> = self.store.search(&self.search.text, self.tab).into_iter().cloned().collect();
+        match key {
+            VK_LEFT => {
+                if !shown.is_empty() && self.selected > 0 {
+                    self.selected -= 1;
+                    let card_x = self.selected as f32 * (CARD_W + CARD_GAP);
+                    if card_x < self.scroll {
+                        self.scroll = card_x;
+                    }
+                    return true;
+                }
+                false
+            }
+            VK_RIGHT => {
+                if self.selected + 1 < shown.len() {
+                    self.selected += 1;
+                    let card_right = self.selected as f32 * (CARD_W + CARD_GAP) + CARD_W;
+                    if card_right > self.scroll + self.strip_w {
+                        self.scroll = (card_right - self.strip_w).max(0.0);
+                    }
+                    return true;
+                }
+                false
+            }
+            VK_TAB if ctrl => {
+                let idx = TABS.iter().position(|(_, k)| *k == self.tab).unwrap_or(0);
+                self.tab = TABS[(idx + 1) % TABS.len()].1;
+                self.selected = 0;
+                self.scroll = 0.0;
+                true
+            }
+            VK_P if ctrl => {
+                let Some(it) = shown.get(self.selected) else { return false };
+                self.store.pin(it.id, !it.pinned);
+                self.dirty = true;
+                self.save(false);
+                true
+            }
+            VK_RETURN => {
+                let Some(it) = shown.get(self.selected) else { return false };
+                let id = it.id;
+                if self.copy_back(id, ctx.hwnd) {
+                    if !ctrl && ctx.cfg.clipboard.paste_on_click {
+                        let target = self.paste_target.map(|h| HWND(h as *mut _));
+                        let (fg, class) = watch::foreground();
+                        if target.is_some() || watch::should_paste(true, class.as_deref(), fg == ctx.hwnd) {
+                            watch::send_paste_when_released(target, ctx.hwnd);
+                        }
+                    }
+                    ctx.tx.send(AppEvent::CloseIsland);
+                    return true;
+                }
+                false
+            }
+            VK_ESCAPE => {
+                if !self.search.text.is_empty() {
+                    self.search.text.clear();
+                    self.selected = 0;
+                    self.scroll = 0.0;
+                    return true;
+                }
+                ctx.tx.send(AppEvent::CloseIsland);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn on_wheel(&mut self, delta: i32) -> bool {
         self.scroll -= delta as f32 / 120.0 * WHEEL_STEP;
         true
@@ -586,11 +721,11 @@ mod tests {
     #[test]
     fn relative_times_read_naturally() {
         let now = 10_000_000;
-        assert_eq!(relative_time(now, now - 5_000), "now");
-        assert_eq!(relative_time(now, now - 3 * 60_000), "3m");
-        assert_eq!(relative_time(now, now - 5 * 3_600_000), "5h");
-        assert_eq!(relative_time(now + 3 * 86_400_000, now), "3d");
-        assert_eq!(relative_time(now, now + 1_000), "now", "clock skew");
+        assert_eq!(relative_time(now, now - 5_000), "vừa xong");
+        assert_eq!(relative_time(now, now - 3 * 60_000), "3p");
+        assert_eq!(relative_time(now, now - 5 * 3_600_000), "5g");
+        assert_eq!(relative_time(now + 3 * 86_400_000, now), "3n");
+        assert_eq!(relative_time(now, now + 1_000), "vừa xong", "clock skew");
     }
 
     #[test]

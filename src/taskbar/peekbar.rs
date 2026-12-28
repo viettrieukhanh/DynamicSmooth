@@ -1,17 +1,22 @@
 //! When the previews (see `peek`) open and close, and clicks on them.
 
-use windows::Win32::Foundation::{LPARAM, LRESULT, POINT};
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, KillTimer, SetTimer, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE};
+use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_ESCAPE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, KillTimer, SetTimer, WM_CAPTURECHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_TIMER,
+};
 
 use super::bar::BarHit;
-use super::peek::{self, Peek, PeekHit, PeekOf};
+use super::peek::{self, GhostOutline, Peek, PeekDrag, PeekHit, PeekOf};
 use super::{Host, WM_MOUSELEAVE, point, winwatch};
 use crate::layout::RectI;
 use crate::log;
+use crate::monitors;
 
 /// Looks whether the pointer has left the previews and their button.
 pub(super) const TIMER_PEEK: usize = 6;
+const TIMER_PEEK_SHOW: usize = 10;
 const PEEK_MS: u32 = 120;
 /// Looks in a row that must find it elsewhere: long enough to cross the gap
 /// between the dock and the previews.
@@ -44,14 +49,15 @@ impl Host {
             return false;
         }
         self.tip.hide();
-        let of = PeekOf { key: &key, bar: i, anchor, monitor: &mon, side: self.side, windows, pops: self.peek.is_none() };
+        let of = PeekOf { key: &key, bar: i, anchor, monitor: &mon, side: self.side, windows };
         match Peek::open(&self.dev, &self.theme, of) {
             Ok(p) => {
                 self.draw_peek(&p);
-                p.show();
+                let peek_hwnd = p.hwnd;
                 self.peek = Some(p);
                 unsafe {
                     SetTimer(Some(self.bars[i].hwnd), TIMER_PEEK, PEEK_MS, None);
+                    SetTimer(Some(peek_hwnd), TIMER_PEEK_SHOW, 16, None);
                 }
                 true
             }
@@ -119,6 +125,10 @@ impl Host {
 
     pub(super) fn on_peek_timer(&mut self, i: usize) {
         if let Some(p) = &mut self.peek {
+            if p.drag.is_some() {
+                p.away = 0;
+                return;
+            }
             p.away = if pointer_in(p.rect) || pointer_in(p.anchor) { 0 } else { p.away + 1 };
             if p.away < AWAY_LOOKS {
                 return;
@@ -131,12 +141,66 @@ impl Host {
     }
 
     /// Messages for the previews' window.
-    pub(super) fn on_peek(&mut self, msg: u32, lp: LPARAM) -> Option<LRESULT> {
+    pub(super) fn on_peek(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         let theme = self.theme.clone();
+        let bar_rects: Vec<RectI> = self.bars.iter().map(|b| b.rect).collect();
         let p = self.peek.as_mut()?;
         let (x, y) = point(lp);
         match msg {
+            WM_TIMER if wp.0 == TIMER_PEEK_SHOW => {
+                unsafe {
+                    let _ = KillTimer(Some(p.hwnd), TIMER_PEEK_SHOW);
+                }
+                p.show();
+            }
+            WM_LBUTTONDOWN => {
+                if let Some(PeekHit::Open(k)) = p.hit(x, y) {
+                    let mut cur = POINT::default();
+                    unsafe {
+                        let _ = GetCursorPos(&mut cur);
+                        SetCapture(p.hwnd);
+                    }
+                    p.drag = Some(PeekDrag {
+                        hwnd: p.windows[k],
+                        start_screen: (cur.x, cur.y),
+                        active: false,
+                        ghost: None,
+                        landing: None,
+                    });
+                }
+            }
             WM_MOUSEMOVE => {
+                if let Some(d) = &mut p.drag {
+                    let mut cur = POINT::default();
+                    if unsafe { GetCursorPos(&mut cur) }.is_ok() {
+                        let pt = (cur.x, cur.y);
+                        if !d.active && peek::drag_started(d.start_screen, pt) {
+                            d.active = true;
+                            d.ghost = GhostOutline::new(theme.accent);
+                        }
+                        if d.active {
+                            p.away = 0;
+                            let in_cancel = p.rect.contains(pt.0, pt.1) || bar_rects.iter().any(|r| r.contains(pt.0, pt.1));
+                            let next = if in_cancel {
+                                None
+                            } else if let Some((win_rect, zoomed)) = winwatch::window_placement_info(d.hwnd) {
+                                let mons = monitors::enumerate();
+                                let cx = (win_rect.left + win_rect.right) / 2;
+                                let cy = (win_rect.top + win_rect.bottom) / 2;
+                                let src = mons.iter().find(|m| m.rect.contains(cx, cy)).or_else(|| mons.first());
+                                let dst = mons.iter().find(|m| m.rect.contains(pt.0, pt.1)).or_else(|| mons.first());
+                                src.zip(dst).and_then(|(s, dst)| peek::compute_window_landing(win_rect, zoomed, s, dst, pt))
+                            } else {
+                                None
+                            };
+                            d.landing = next;
+                            if let Some(g) = &mut d.ghost {
+                                g.update(next.map(|l| l.rect));
+                            }
+                        }
+                    }
+                    return Some(LRESULT(0));
+                }
                 if !p.tracking {
                     let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: p.hwnd, dwHoverTime: 0 };
                     p.tracking = unsafe { TrackMouseEvent(&mut t) }.is_ok();
@@ -152,12 +216,36 @@ impl Host {
                 p.hover = None;
                 p.show_hover(&theme);
             }
-            WM_LBUTTONUP | WM_MBUTTONUP => match p.hit(x, y) {
-                Some(PeekHit::Open(k)) if msg == WM_LBUTTONUP => {
+            WM_KEYDOWN if VIRTUAL_KEY(wp.0 as u16) == VK_ESCAPE => {
+                if p.drag.take().is_some() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
+            }
+            WM_CAPTURECHANGED => {
+                p.drag = None;
+            }
+            WM_LBUTTONUP => {
+                if let Some(d) = p.drag.take() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    if d.active {
+                        if let Some(l) = d.landing {
+                            winwatch::move_window_to(d.hwnd, l.rect, l.remaximize);
+                            self.close_peek();
+                        }
+                        return Some(LRESULT(0));
+                    }
+                }
+                if let Some(PeekHit::Open(k)) = p.hit(x, y) {
                     let h = p.windows[k];
                     self.close_peek();
                     winwatch::activate(h);
                 }
+            }
+            WM_MBUTTONUP => match p.hit(x, y) {
                 // The middle button closes a window, as in Windows.
                 Some(PeekHit::Open(k) | PeekHit::Close(k)) => winwatch::close(p.windows[k]),
                 None => {}

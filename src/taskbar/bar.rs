@@ -306,14 +306,6 @@ fn rest_swell() -> f32 {
     Lens::full(0.0).swell()
 }
 
-/// How much more the dock grows under the pointer (DIP), fully in.
-const BUMP: f32 = 4.0;
-
-/// The dock's bump for `lens`, in step with its effect.
-fn bump(lens: &Lens) -> f32 {
-    BUMP * lens.swell() / Lens::full(0.0).swell()
-}
-
 /// Whether the dock, gone down to `dock`, stays in its `window`: moving a
 /// window and the glass's new place inside it reach the screen a frame
 /// apart, and the dock jumped.
@@ -669,13 +661,12 @@ impl Bar {
         self.show_hover(hover, theme);
     }
 
-    /// The next frame of the effect under the pointer.
+    /// The next frame of the effect under the pointer (icons grow without bulging the dock).
     pub fn draw_lens(&mut self, dev: &RenderDevice, text: &TextCache, theme: &Theme) {
-        self.lay_out();
         self.repaint(dev, text, theme);
     }
 
-    /// Puts the dock and its parts where the scene and the lens want them.
+    /// Puts the dock and its parts where the scene wants them.
     fn lay_out(&mut self) {
         let Some(scene) = &self.scene else { return };
         let s = self.monitor.scale;
@@ -692,11 +683,10 @@ impl Bar {
             clock: scene.clock.is_some(),
             desktop: scene.desktop,
         };
-        let swell = rest_swell() + bump(&self.lens);
+        let swell = rest_swell();
         let parts = layout_dock_split(self.thick + swell, span, vertical, contents, BUTTON_W * self.icons, self.hang.is_none());
         let dock = self.dock_for(parts.len, swell);
-        let rest = self.dock_for(parts.len, rest_swell());
-        self.rest = Some(rest);
+        self.rest = Some(dock);
         let old_islands = self.parts.islands.clone();
         // Store window-relative parts first so `island_panes` knows the split geometry.
         let at = offset_in(dock, self.rect);
@@ -705,34 +695,14 @@ impl Bar {
         self.parts = parts.moved(at.x / s + dx, at.y / s + dy);
         self.hits = hits_of(&self.parts);
 
-        let swollen = !self.lens.at_rest() || self.dock.is_some_and(|d| across(d, vertical) != across(rest, vertical));
-        let res = if swollen { self.swell_to(dock, parts.len) } else { self.spring_to(dock, &old_islands) };
-        if let Err(e) = res {
+        if let Err(e) = self.spring_to(dock, &old_islands) {
             log::debug(&format!("taskbar resize failed: {e}"));
         }
-        // Re-align parts in case `self.rect` moved during `spring_to`/`swell_to`.
+        // Re-align parts in case `self.rect` moved during `spring_to`.
         let at = offset_in(dock, self.rect);
         self.laid = self.rect;
         self.parts = parts.moved(at.x / s + dx, at.y / s + dy);
         self.hits = hits_of(&self.parts);
-    }
-
-    /// Puts the dock on `dock` at once, in a window with room for all it
-    /// may still swell; back to its own size once it has gone down.
-    fn swell_to(&mut self, dock: RectI, len: f32) -> Result<()> {
-        if self.lens.at_rest() {
-            return self.settle(dock);
-        }
-        let window = self.dock_for(len, rest_swell() + BUMP);
-        self.dock = Some(dock);
-        self.shrinking = false;
-        if self.rect != window {
-            self.set_window(window)?;
-        } else {
-            self.clip(None);
-        }
-        self.set_visual_panes(dock, false)?;
-        Ok(())
     }
 
     /// Paints the last scene again, where everything already is.
@@ -758,16 +728,10 @@ impl Bar {
     pub fn show_hover(&mut self, part: Option<BarHit>, theme: &Theme) {
         let s = self.monitor.scale;
         let vertical = self.side.is_vertical();
-        // It glides straight to the size its icon is growing to.
-        let full = self.lens.on.then(|| self.thick + rest_swell() + BUMP);
         let cell = part.and_then(|hv| self.hits.iter().find(|(_, h)| *h == hv)).map(|(r, hit)| {
-            let cell = match full {
-                Some(t) if vertical => RectF { x: 0.0, w: t, ..*r },
-                Some(t) => RectF { y: 0.0, h: t, ..*r },
-                None => *r,
-            };
+            let cell = *r;
             let app = matches!(hit, BarHit::Start | BarHit::Search | BarHit::Task(_));
-            let grows = app && full.is_some();
+            let grows = app && self.lens.on;
             let r = match hit {
                 BarHit::Battery if !vertical => wide_highlight(cell, self.side, HIGHLIGHT),
                 BarHit::Battery | BarHit::Clock | BarHit::Desktop => wide_highlight(cell, self.side, self.thick - 2.0 * WIDE_INSET),
@@ -840,11 +804,6 @@ pub fn chevron_glyph(side: Side, open: bool) -> char {
         Side::Right => (LEFT, RIGHT),
     };
     if open { back } else { into }
-}
-
-/// How thick `r` is, across a dock's length (px).
-fn across(r: RectI, vertical: bool) -> i32 {
-    if vertical { r.width() } else { r.height() }
 }
 
 /// A `size` square in the middle of `cell`.

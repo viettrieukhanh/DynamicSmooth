@@ -103,6 +103,48 @@ pub fn save_keys(table: &str, keys: &[(&str, &str)]) -> Result<crate::config::Co
     Ok(cfg)
 }
 
+/// Validates and writes config from `src` to `dest`.
+pub fn export_to(src: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+    let text = match std::fs::read_to_string(src) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "# DynamicSmooth config\n".to_string(),
+        Err(e) => return Err(format!("không đọc được cấu hình: {e}")),
+    };
+    crate::config::parse(&text).map_err(|e| format!("cấu hình hiện tại không hợp lệ: {e}"))?;
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("không tạo được thư mục đích: {e}"))?;
+    }
+    std::fs::write(dest, &text).map_err(|e| format!("ghi tệp thất bại: {e}"))
+}
+
+/// Validates `src` TOML first, then atomically replaces `dest`.
+pub fn import_from(src: &std::path::Path, dest: &std::path::Path) -> Result<crate::config::Config, String> {
+    let meta = std::fs::metadata(src).map_err(|e| format!("không mở được tệp: {e}"))?;
+    if meta.len() > 1_048_576 {
+        return Err("tệp cấu hình quá lớn (> 1 MB)".into());
+    }
+    let text = std::fs::read_to_string(src).map_err(|e| format!("không đọc được tệp UTF-8: {e}"))?;
+    let cfg = crate::config::parse(&text).map_err(|e| e.to_string())?;
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("không tạo được thư mục cấu hình: {e}"))?;
+    }
+    let tmp = dest.with_extension("toml.tmp");
+    std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, dest)).map_err(|e| format!("lưu cấu hình thất bại: {e}"))?;
+    Ok(cfg)
+}
+
+pub fn export_config(dest: &std::path::Path) -> Result<(), String> {
+    export_to(&crate::config::config_path(), dest)
+}
+
+pub fn import_config(src: &std::path::Path) -> Result<crate::config::Config, String> {
+    import_from(src, &crate::config::config_path())
+}
+
 /// A TOML basic string.
 pub fn toml_string(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
@@ -177,5 +219,38 @@ mod tests {
     fn toml_strings_are_escaped() {
         assert_eq!(toml_string(r#"a"b\c"#), r#""a\"b\\c""#);
         assert_eq!(toml_array(&["music".into(), "tools".into()]), "[\"music\", \"tools\"]");
+    }
+
+    #[test]
+    fn export_and_import_round_trip_valid_config() {
+        let dir = std::env::temp_dir().join("dynamicsmooth_settings_rt");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("config.toml");
+        let exported = dir.join("backup.toml");
+        let dest = dir.join("applied.toml");
+        std::fs::write(&src, "theme = \"ocean\"\n[island]\ncollapsed_w = 240\n").unwrap();
+
+        export_to(&src, &exported).unwrap();
+        let cfg = import_from(&exported, &dest).unwrap();
+        assert_eq!(cfg.theme, "ocean");
+        assert_eq!(cfg.island.collapsed_w, 240.0);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), std::fs::read_to_string(&src).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_rejects_invalid_toml_without_overwriting_destination() {
+        let dir = std::env::temp_dir().join("dynamicsmooth_settings_bad");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("bad.toml");
+        let dest = dir.join("config.toml");
+        std::fs::write(&bad, "unknown_bogus_key = 123\n").unwrap();
+        std::fs::write(&dest, "theme = \"glass\"\n").unwrap();
+
+        assert!(import_from(&bad, &dest).is_err());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "theme = \"glass\"\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

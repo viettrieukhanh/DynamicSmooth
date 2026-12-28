@@ -4,6 +4,7 @@
 //! it applies live.
 
 use std::cell::Cell;
+use std::path::PathBuf;
 
 use windows::Foundation::Numerics::Vector2;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
@@ -13,12 +14,17 @@ use windows::Win32::Graphics::Dwm::{
     DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmExtendFrameIntoClientArea,
     DwmSetWindowAttribute,
 };
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::{
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FileOpenDialog, FileSaveDialog,
+    IFileOpenDialog, IFileSaveDialog, SIGDN_FILESYSPATH, ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
     GetSystemMetrics, GetWindowLongPtrW, HICON, IDC_ARROW, IMAGE_ICON, IsIconic, LR_DEFAULTCOLOR, LoadCursorW, LoadIconW, LoadImageW, MINMAXINFO,
@@ -69,6 +75,8 @@ enum Hit {
     Unmute(String),
     OpenData,
     OpenConfig,
+    ExportConfig,
+    ImportConfig,
     Project,
 }
 
@@ -86,6 +94,7 @@ struct Win {
     scroll: f32,
     /// Slider being dragged: (row index, track, value shown).
     drag: Option<(usize, RectF, f32)>,
+    status: Option<(String, bool)>,
     scale: f32,
     size: (f32, f32),
 }
@@ -238,6 +247,7 @@ impl Win {
             hits: Vec::new(),
             scroll: 0.0,
             drag: None,
+            status: None,
             scale,
             size: (0.0, 0.0),
         })
@@ -464,7 +474,7 @@ impl Win {
             }
             Control::Themes => self.draw_themes(p, r, hits),
             Control::Muted => self.draw_muted(p, r, hits),
-            Control::DataFolder => draw_data(p, r, hits),
+            Control::DataFolder => draw_data(p, r, hits, self.status.as_ref()),
             Control::About => draw_about(p, r, hits),
         }
     }
@@ -518,6 +528,7 @@ impl Win {
             Hit::Nav(i) => {
                 self.page = i;
                 self.scroll = 0.0;
+                self.status = None;
             }
             Hit::Toggle(t, k, on) => self.write(t, k, &on.to_string()),
             Hit::Choice(t, k, v) => self.write(t, k, &toml_string(v)),
@@ -535,7 +546,26 @@ impl Win {
             }
             Hit::OpenData => shell_open(&config::data_dir().to_string_lossy()),
             Hit::OpenConfig => shell_open(&config::config_path().to_string_lossy()),
-            Hit::Project => shell_open("https://github.com/Rover1218/PixelPerch"),
+            Hit::ExportConfig => {
+                if let Some(path) = pick_save_toml(self.hwnd) {
+                    self.status = Some(match super::edit::export_config(&path) {
+                        Ok(()) => ("Đã xuất cài đặt thành công".into(), false),
+                        Err(e) => (format!("Xuất thất bại: {e}"), true),
+                    });
+                }
+            }
+            Hit::ImportConfig => {
+                if let Some(path) = pick_open_toml(self.hwnd) {
+                    self.status = Some(match super::edit::import_config(&path) {
+                        Ok(cfg) => {
+                            self.cfg = cfg;
+                            ("Đã áp dụng cài đặt mới".into(), false)
+                        }
+                        Err(e) => (format!("Tệp không hợp lệ: {e}"), true),
+                    });
+                }
+            }
+            Hit::Project => shell_open("https://github.com/viettrieukhanh/DynamicSmooth"),
             Hit::Slider(i, track) => {
                 unsafe {
                     SetCapture(self.hwnd);
@@ -604,7 +634,7 @@ fn row_height(r: &Row, w: f32, themes: usize) -> f32 {
     match r.control {
         Control::Themes => 62.0 + themes.div_ceil(themes_in_row(w)) as f32 * CARD_STEP,
         Control::Muted => 98.0,
-        Control::DataFolder => 150.0,
+        Control::DataFolder => 212.0,
         Control::About => 112.0,
         _ if r.desc.is_empty() => TOP_ROW_H,
         _ => 64.0,
@@ -638,14 +668,62 @@ pub fn aurora(p: &mut Painter, w: f32, h: f32) {
     }
 }
 
-fn draw_data(p: &mut Painter, r: RectF, hits: &mut Vec<(RectF, Hit)>) {
+fn draw_data(p: &mut Painter, r: RectF, hits: &mut Vec<(RectF, Hit)>, status: Option<&(String, bool)>) {
     let mono = TextStyle { size: 12.0, color: faint(0xD8), mono: true, ..TextStyle::default() };
     let dir = config::data_dir();
     p.text(&dir.to_string_lossy(), RectF { x: r.x + 18.0, y: r.y + 58.0, w: r.w - 36.0, h: 18.0 }, &mono);
     draw_buttons(p, r.x + 18.0, r.y + 86.0, [("Mở thư mục dữ liệu", Hit::OpenData), ("Mở tệp cấu hình", Hit::OpenConfig)], hits);
+    draw_buttons(p, r.x + 18.0, r.y + 124.0, [("Xuất cài đặt", Hit::ExportConfig), ("Áp dụng cài đặt", Hit::ImportConfig)], hits);
     let ident = if crate::notifications::listener::has_package_identity() { "đã thiết lập" } else { "chưa thiết lập: xem thẻ Thông báo" };
     let st = TextStyle { size: 11.5, color: faint(0x88), ..TextStyle::default() };
-    p.text(&format!("Thông báo: {ident}"), RectF { x: r.x + 18.0, y: r.y + 124.0, w: r.w - 36.0, h: 18.0 }, &st);
+    p.text(&format!("Thông báo: {ident}"), RectF { x: r.x + 18.0, y: r.y + 162.0, w: r.w - 36.0, h: 18.0 }, &st);
+    if let Some((msg, is_err)) = status {
+        let color = if *is_err { Rgba(0xFF, 0x6B, 0x6B, 0xFF) } else { p.theme.accent };
+        let msg_st = TextStyle { size: 11.5, weight: 600, color, ..TextStyle::default() };
+        p.text(msg, RectF { x: r.x + 18.0, y: r.y + 184.0, w: r.w - 36.0, h: 18.0 }, &msg_st);
+    }
+}
+
+fn pick_save_toml(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dialog.GetOptions().ok()?;
+        dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST).ok()?;
+        let filters = [
+            COMDLG_FILTERSPEC { pszName: w!("Cấu hình TOML"), pszSpec: w!("*.toml") },
+            COMDLG_FILTERSPEC { pszName: w!("Tất cả tệp"), pszSpec: w!("*.*") },
+        ];
+        dialog.SetFileTypes(&filters).ok()?;
+        dialog.SetDefaultExtension(w!("toml")).ok()?;
+        dialog.SetFileName(w!("DynamicSmooth-config.toml")).ok()?;
+        dialog.SetTitle(w!("Xuất cài đặt")).ok()?;
+        dialog.Show(Some(owner)).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let pw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = PathBuf::from(pw.to_string().ok()?);
+        CoTaskMemFree(Some(pw.0.cast()));
+        Some(path)
+    }
+}
+
+fn pick_open_toml(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dialog.GetOptions().ok()?;
+        dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST).ok()?;
+        let filters = [
+            COMDLG_FILTERSPEC { pszName: w!("Cấu hình TOML"), pszSpec: w!("*.toml") },
+            COMDLG_FILTERSPEC { pszName: w!("Tất cả tệp"), pszSpec: w!("*.*") },
+        ];
+        dialog.SetFileTypes(&filters).ok()?;
+        dialog.SetTitle(w!("Áp dụng cài đặt")).ok()?;
+        dialog.Show(Some(owner)).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let pw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = PathBuf::from(pw.to_string().ok()?);
+        CoTaskMemFree(Some(pw.0.cast()));
+        Some(path)
+    }
 }
 
 fn draw_buttons<const N: usize>(p: &mut Painter, mut x: f32, y: f32, all: [(&str, Hit); N], hits: &mut Vec<(RectF, Hit)>) {
@@ -667,7 +745,7 @@ fn button(p: &mut Painter, x: f32, y: f32, label: &str) -> RectF {
 
 fn draw_about(p: &mut Painter, r: RectF, hits: &mut Vec<(RectF, Hit)>) {
     let st = TextStyle { size: 12.0, color: faint(0xD8), ..TextStyle::default() };
-    let line = format!("Phiên bản {} · Bản tiếng Việt cá nhân", env!("CARGO_PKG_VERSION"));
+    let line = format!("DynamicSmooth · Phiên bản {}", env!("CARGO_PKG_VERSION"));
     p.text(&line, RectF { x: r.x + 18.0, y: r.y + 40.0, w: r.w - 36.0, h: 18.0 }, &st);
     draw_buttons(p, r.x + 18.0, r.y + 68.0, [("Trang dự án", Hit::Project)], hits);
 }

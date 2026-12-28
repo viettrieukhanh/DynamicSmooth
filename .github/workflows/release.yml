@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests
+        run: cargo test --quiet
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package installer
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item -Force target\release\pixelperch.exe dist\DynamicSmooth-Setup.exe
+          Compress-Archive -Force -Path dist\DynamicSmooth-Setup.exe -DestinationPath "dist\DynamicSmooth-$tag-Setup.zip"
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          gh release create $tag `
+            dist\DynamicSmooth-Setup.exe `
+            "dist\DynamicSmooth-$tag-Setup.zip" `
+            --title "DynamicSmooth $tag" `
+            --generate-notes

@@ -256,6 +256,7 @@ pub fn pages() -> Vec<Page> {
                 row("Micrô trên Dock", "Hiện khi tắt tiếng hoặc đang dùng; bấm để mở cài đặt", toggle("taskbar", "mic", |c| c.taskbar.mic)),
                 row("Mạng trên Dock", "Hiện trạng thái LAN / Wi-Fi / Offline và tên mạng khi rê chuột", toggle("taskbar", "network", |c| c.taskbar.network)),
                 row("Đồng hồ trên Dock", "Thanh nổi đã hiển thị giờ khi không phát nhạc", toggle("taskbar", "clock", |c| c.taskbar.clock)),
+                row("Vòng quota AI", "Hiển thị viên tròn hạn mức AI trên Dock", toggle("taskbar", "ai_ring", |c| c.taskbar.ai_ring)),
                 row("Hiện màn hình nền", "Dải mảnh ở cuối Dock để thu nhỏ tất cả cửa sổ", toggle("taskbar", "desktop", |c| c.taskbar.desktop)),
                 row("Phóng to biểu tượng", "Biểu tượng phóng lớn khi rê chuột qua", toggle("taskbar", "zoom", |c| c.taskbar.zoom)),
                 row(
@@ -409,7 +410,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(keys, ["enabled", "shape", "edge", "autohide", "hide", "monitors", "apps", "badges", "search", "mic", "network", "clock", "desktop", "zoom", "speed", "height", "icons", "gap"]);
+        assert_eq!(keys, ["enabled", "shape", "edge", "autohide", "hide", "monitors", "apps", "badges", "search", "mic", "network", "clock", "ai_ring", "desktop", "zoom", "speed", "height", "icons", "gap"]);
     }
 
     #[test]

@@ -133,6 +133,8 @@ pub enum BarHit {
     Clock,
     /// The strip that shows the desktop.
     Desktop,
+    /// Circular AI quota ring island.
+    AiRing,
 }
 
 /// The microphone, as its button shows it.
@@ -167,6 +169,8 @@ pub struct BarScene {
     pub chevron: Option<bool>,
     /// With the "Show desktop" strip at the end.
     pub desktop: bool,
+    /// AI quota rings `(remaining_pct, color)` when `ai_ring` is enabled.
+    pub ai_rings: Option<Vec<(u8, Rgba)>>,
 }
 
 /// One app's button.
@@ -399,7 +403,7 @@ impl Bar {
 
     fn radius_dip(&self) -> f32 {
         if self.hang.is_none() {
-            DOCK_RADIUS_ISLAND.min((self.thick + rest_swell()) / 2.0)
+            (self.thick + rest_swell()) / 2.0
         } else {
             DOCK_RADIUS
         }
@@ -682,6 +686,7 @@ impl Bar {
             battery: scene.battery.is_some(),
             clock: scene.clock.is_some(),
             desktop: scene.desktop,
+            ai_ring: scene.ai_rings.is_some(),
         };
         let swell = rest_swell();
         let parts = layout_dock_split(self.thick + swell, span, vertical, contents, BUTTON_W * self.icons, self.hang.is_none());
@@ -854,6 +859,7 @@ fn hits_of(p: &DockParts) -> Vec<(RectF, BarHit)> {
     v.extend(p.battery.map(|r| (r, BarHit::Battery)));
     v.extend(p.clock.map(|r| (r, BarHit::Clock)));
     v.extend(p.desktop.map(|r| (r, BarHit::Desktop)));
+    v.extend(p.ai_ring.map(|r| (r, BarHit::AiRing)));
     v
 }
 
@@ -956,10 +962,13 @@ fn paint(p: &mut Painter, parts: &DockParts, body: RectF, scene: &BarScene, look
         battery(p, cell, level, theme, side.is_vertical());
     }
     if let (Some(cell), Some(now)) = (parts.clock, &scene.clock) {
-        clock(p, cell, theme, now);
+        clock(p, cell, theme, now, side.is_vertical());
     }
     if let Some(cell) = parts.desktop {
         p.round_rect(desktop_mark(cell, side), 1.0, faint);
+    }
+    if let (Some(cell), Some(rings)) = (parts.ai_ring, &scene.ai_rings) {
+        ai_ring_cell(p, cell, theme, scene.accent, rings);
     }
 }
 
@@ -1103,13 +1112,53 @@ fn battery(p: &mut Painter, cell: RectF, (pct, charging): (u8, bool), theme: &Th
     }
 }
 
-/// Time over date, centred in its cell.
-fn clock(p: &mut Painter, cell: RectF, theme: &Theme, (time, date): &(String, String)) {
-    let st = TextStyle { size: TEXT_SIZE, color: theme.text, align: Align::Center, ..TextStyle::default() };
-    let sub = TextStyle { color: theme.subtext, ..st.clone() };
-    let mid = cell.y + cell.h / 2.0;
-    p.text(time, RectF { y: mid - LINE_H, h: LINE_H, ..cell }, &st);
-    p.text(date, RectF { y: mid, h: LINE_H, ..cell }, &sub);
+/// Time over date on vertical dock, or inline "Mon 28  14:43" on horizontal dock.
+fn clock(p: &mut Painter, cell: RectF, theme: &Theme, (a, b): &(String, String), narrow: bool) {
+    if narrow {
+        let st = TextStyle { size: TEXT_SIZE, color: theme.text, align: Align::Center, ..TextStyle::default() };
+        let sub = TextStyle { color: theme.subtext, ..st.clone() };
+        let mid = cell.y + cell.h / 2.0;
+        p.text(a, RectF { y: mid - LINE_H, h: LINE_H, ..cell }, &st);
+        p.text(b, RectF { y: mid, h: LINE_H, ..cell }, &sub);
+    } else {
+        let sub = TextStyle { size: TEXT_SIZE, color: theme.subtext, ..TextStyle::default() };
+        let bold = TextStyle { size: TEXT_SIZE, weight: 600, color: theme.text, mono: true, ..TextStyle::default() };
+        let w_a = p.text_width(a, &sub).ceil();
+        let w_b = p.text_width(b, &bold).ceil();
+        let gap = 8.0;
+        let x = cell.x + ((cell.w - w_a - gap - w_b) / 2.0).max(2.0);
+        let y = cell.y + (cell.h - LINE_H) / 2.0;
+        p.text(a, RectF { x, y, w: w_a + 1.0, h: LINE_H }, &sub);
+        p.text(b, RectF { x: x + w_a + gap, y, w: w_b + 1.0, h: LINE_H }, &bold);
+    }
+}
+
+/// Concentric AI quota rings inside a circular glass pill, with the lowest remaining % centered.
+fn ai_ring_cell(p: &mut Painter, cell: RectF, theme: &Theme, accent: Rgba, rings: &[(u8, Rgba)]) {
+    let side = cell.w.min(cell.h);
+    let cx = cell.x + cell.w / 2.0;
+    let cy = cell.y + cell.h / 2.0;
+    let r_out = (side * 0.39).clamp(15.0, 23.0);
+    let r_in = (r_out - 4.2).max(10.0);
+    let track = Rgba(theme.text.0, theme.text.1, theme.text.2, 0x24);
+    if rings.is_empty() {
+        p.ring_arc(cx, cy, r_out, 2.5, 0.72, Rgba(accent.0, accent.1, accent.2, 0x90), track);
+        let font_sz = (side * 0.19).clamp(8.5, 11.5);
+        let st = TextStyle { size: font_sz, weight: 600, color: theme.subtext, align: Align::Center, ..TextStyle::default() };
+        p.text("--", RectF { x: cx - r_in, y: cy - font_sz * 0.72, w: r_in * 2.0, h: font_sz * 1.44 }, &st);
+        return;
+    }
+    let (pct0, col0) = rings[0];
+    p.ring_arc(cx, cy, r_out, 2.6, f32::from(pct0) / 100.0, col0, track);
+    if let Some(&(pct1, col1)) = rings.get(1) {
+        p.ring_arc(cx, cy, r_in, 2.1, f32::from(pct1) / 100.0, col1, track);
+    }
+    let (min_pct, min_col) = rings.iter().copied().min_by_key(|(pct, _)| *pct).unwrap_or((pct0, col0));
+    let label = format!("{min_pct}%");
+    let font_sz = (if min_pct >= 100 { side * 0.175 } else { side * 0.205 }).clamp(8.5, 12.5);
+    let text_col = if min_pct <= 25 { min_col } else { theme.text };
+    let st = TextStyle { size: font_sz, weight: 700, color: text_col, align: Align::Center, ..TextStyle::default() };
+    p.text(&label, RectF { x: cx - r_in, y: cy - font_sz * 0.72, w: r_in * 2.0, h: font_sz * 1.44 }, &st);
 }
 
 #[cfg(test)]
@@ -1305,7 +1354,7 @@ mod tests {
             flashing: false,
             hop: 0.0,
         };
-        let contents = Contents { search: true, tasks: 8, tray: 0, chevron: true, mic: true, network: true, battery: true, clock: true, desktop: true };
+        let contents = Contents { search: true, tasks: 8, tray: 0, chevron: true, mic: true, network: true, battery: true, clock: true, desktop: true, ai_ring: false };
         let w = layout_dock(THICK, 1200.0, false, contents, BUTTON_W).len.ceil();
         let lens = lens(w);
         let thick = THICK + lens.swell();
@@ -1339,6 +1388,7 @@ mod tests {
                 tray: Vec::new(),
                 chevron: Some(false),
                 desktop: true,
+                ai_rings: None,
             };
             let look = Look { theme: &theme, side: Side::Bottom, lens, hair: 0.5, icons: 1.0, floating: false, radius: DOCK_RADIUS };
             paint(p, &parts, RectF { x: 0.0, y: h - thick, w, h: thick }, &scene, &look);

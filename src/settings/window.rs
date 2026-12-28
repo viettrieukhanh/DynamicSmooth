@@ -5,6 +5,7 @@
 
 use std::cell::Cell;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use windows::Foundation::Numerics::Vector2;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
@@ -28,9 +29,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
     GetSystemMetrics, GetWindowLongPtrW, HICON, IDC_ARROW, IMAGE_ICON, IsIconic, LR_DEFAULTCOLOR, LoadCursorW, LoadIconW, LoadImageW, MINMAXINFO,
-    SM_CXSMICON, SM_CYSMICON, RegisterClassExW, SW_RESTORE, SW_SHOWNORMAL,
+    SM_CXSMICON, SM_CYSMICON, PostMessageW, RegisterClassExW, SW_RESTORE, SW_SHOWNORMAL,
     SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ACTIVATE,
-    WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
+    WM_APP, WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
     WM_SIZE, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, Result, w};
@@ -54,6 +55,9 @@ const TOP: f32 = 78.0;
 const ROW_GAP: f32 = 8.0;
 const WHEEL_STEP: f32 = 60.0;
 const WHITE: Rgba = Rgba(0xFF, 0xFF, 0xFF, 0xFF);
+const WM_UPDATE_STATUS: u32 = WM_APP + 50;
+
+static UPDATE_STATUS: Mutex<Option<(String, bool)>> = Mutex::new(None);
 
 fn faint(a: u8) -> Rgba {
     Rgba(0xFF, 0xFF, 0xFF, a)
@@ -77,6 +81,7 @@ enum Hit {
     OpenConfig,
     ExportConfig,
     ImportConfig,
+    Update,
     Project,
 }
 
@@ -95,6 +100,7 @@ struct Win {
     /// Slider being dragged: (row index, track, value shown).
     drag: Option<(usize, RectF, f32)>,
     status: Option<(String, bool)>,
+    update_status: Option<(String, bool)>,
     scale: f32,
     size: (f32, f32),
 }
@@ -248,6 +254,7 @@ impl Win {
             scroll: 0.0,
             drag: None,
             status: None,
+            update_status: None,
             scale,
             size: (0.0, 0.0),
         })
@@ -281,6 +288,12 @@ impl Win {
             WM_CLOSE => unsafe {
                 let _ = DestroyWindow(self.hwnd);
             },
+            WM_UPDATE_STATUS => {
+                if let Ok(mut slot) = UPDATE_STATUS.lock() {
+                    self.update_status = slot.take();
+                }
+                self.redraw();
+            }
             _ => return None,
         }
         Some(LRESULT(0))
@@ -475,7 +488,7 @@ impl Win {
             Control::Themes => self.draw_themes(p, r, hits),
             Control::Muted => self.draw_muted(p, r, hits),
             Control::DataFolder => draw_data(p, r, hits, self.status.as_ref()),
-            Control::About => draw_about(p, r, hits),
+            Control::About => draw_about(p, r, hits, self.update_status.as_ref()),
         }
     }
 
@@ -565,6 +578,17 @@ impl Win {
                     });
                 }
             }
+            Hit::Update => {
+                let hwnd_raw = self.hwnd.0 as isize;
+                crate::setup::updater::start_manual_update(move |msg, is_err| {
+                    if let Ok(mut slot) = UPDATE_STATUS.lock() {
+                        *slot = Some((msg, is_err));
+                    }
+                    unsafe {
+                        let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_UPDATE_STATUS, WPARAM(0), LPARAM(0));
+                    }
+                });
+            }
             Hit::Project => shell_open("https://github.com/viettrieukhanh/DynamicSmooth"),
             Hit::Slider(i, track) => {
                 unsafe {
@@ -635,7 +659,7 @@ fn row_height(r: &Row, w: f32, themes: usize) -> f32 {
         Control::Themes => 62.0 + themes.div_ceil(themes_in_row(w)) as f32 * CARD_STEP,
         Control::Muted => 98.0,
         Control::DataFolder => 212.0,
-        Control::About => 112.0,
+        Control::About => 136.0,
         _ if r.desc.is_empty() => TOP_ROW_H,
         _ => 64.0,
     }
@@ -743,11 +767,16 @@ fn button(p: &mut Painter, x: f32, y: f32, label: &str) -> RectF {
     b
 }
 
-fn draw_about(p: &mut Painter, r: RectF, hits: &mut Vec<(RectF, Hit)>) {
+fn draw_about(p: &mut Painter, r: RectF, hits: &mut Vec<(RectF, Hit)>, status: Option<&(String, bool)>) {
     let st = TextStyle { size: 12.0, color: faint(0xD8), ..TextStyle::default() };
     let line = format!("DynamicSmooth · Phiên bản {}", env!("CARGO_PKG_VERSION"));
     p.text(&line, RectF { x: r.x + 18.0, y: r.y + 40.0, w: r.w - 36.0, h: 18.0 }, &st);
-    draw_buttons(p, r.x + 18.0, r.y + 68.0, [("Trang dự án", Hit::Project)], hits);
+    draw_buttons(p, r.x + 18.0, r.y + 68.0, [("Cập nhật", Hit::Update), ("Trang dự án", Hit::Project)], hits);
+    if let Some((msg, is_err)) = status {
+        let color = if *is_err { Rgba(0xFF, 0x6B, 0x6B, 0xFF) } else { p.theme.accent };
+        let msg_st = TextStyle { size: 11.5, weight: 600, color, ..TextStyle::default() };
+        p.text(msg, RectF { x: r.x + 18.0, y: r.y + 106.0, w: r.w - 36.0, h: 18.0 }, &msg_st);
+    }
 }
 
 fn theme_label(name: &str) -> String {

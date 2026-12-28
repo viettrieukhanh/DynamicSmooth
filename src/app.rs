@@ -372,6 +372,12 @@ impl App {
             log::debug(&format!("clipboard listener failed: {e}"));
         }
         app.apply_autostart();
+        if !crate::store::STORE
+            && let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            crate::setup::install::tidy(dir);
+        }
         app.look_at_wallpaper(false);
         Ok(app)
     }
@@ -1058,13 +1064,17 @@ impl App {
     /// The dock's battery was clicked: the notch's Quick Controls, or
     /// Windows' own quick settings when the notch can't show them.
     fn open_controls(&mut self) {
-        let tab = self.panels.iter().position(|p| p.id() == PanelId::Controls);
+        self.open_panel(PanelId::Controls);
+    }
+
+    fn open_panel(&mut self, id: PanelId) {
+        let tab = self.panels.iter().position(|p| p.id() == id);
         let can = tab.is_some() && !self.paused && self.presence != Presence::Hidden;
         let open = self.size == SizeClass::Expanded;
         match (controls_action(can), tab) {
             // A second click closes it, like Windows' own quick settings.
             (ControlsAction::Notch, Some(idx)) if open && self.active == idx => self.collapse(),
-            (ControlsAction::Notch, Some(_)) if open => self.select_tab(PanelId::Controls),
+            (ControlsAction::Notch, Some(_)) if open => self.select_tab(id),
             (ControlsAction::Notch, Some(idx)) => {
                 // Collapsed: open straight onto the tab (expand opens it).
                 self.active = idx;
@@ -1073,7 +1083,8 @@ impl App {
                     self.held_until = Some(unsafe { GetTickCount64() } + DOCK_HOLD_MS);
                 }
             }
-            _ => crate::controls::system::send_keys(&[VK_LWIN.0, u16::from(b'A')]),
+            _ if id == PanelId::Controls => crate::controls::system::send_keys(&[VK_LWIN.0, u16::from(b'A')]),
+            _ => {}
         }
     }
 
@@ -1142,6 +1153,7 @@ impl App {
             AppEvent::ConfigChanged => self.reload_config(),
             AppEvent::Run(cmd) => self.run_tray(cmd),
             AppEvent::OpenControls => self.open_controls(),
+            AppEvent::OpenAgent => self.open_panel(PanelId::Agent),
             AppEvent::CloseIsland => self.collapse(),
             AppEvent::Tool(n) => {
                 self.on_tool(&n);

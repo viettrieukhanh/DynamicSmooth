@@ -184,7 +184,7 @@ impl Default for Theme {
     fn default() -> Self {
         Self {
             backdrop: Backdrop::Glass,
-            tint: Rgba(0x16, 0x18, 0x1E, 0x8E),
+            tint: Rgba(0x16, 0x18, 0x1E, 0x84),
             text: WHITE,
             subtext: WHITE_DIM,
             accent: ACCENT,
@@ -431,6 +431,8 @@ pub struct TaskbarCfg {
     pub network: bool,
     /// The time and date on the dock too (the notch shows them when idle).
     pub clock: bool,
+    /// Circular AI quota ring island on the dock.
+    pub ai_ring: bool,
     /// Dock thickness in DIPs (32..=72): its height, or its width on a side edge.
     pub height: f32,
     /// Gap between the dock and the screen edge in DIPs (0..=24).
@@ -461,6 +463,7 @@ impl Default for TaskbarCfg {
             mic: true,
             network: true,
             clock: false,
+            ai_ring: true,
             height: 48.0,
             gap: 10.0,
             icons: 110.0,

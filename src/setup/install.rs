@@ -124,16 +124,48 @@ fn patiently(act: impl Fn() -> io::Result<()>) -> io::Result<()> {
     }
 }
 
-/// At the app's start: what it took the place of goes.
+fn has_temp_installers(temp_dir: &Path) -> bool {
+    let prefix = super::updater::TEMP_PREFIX;
+    std::fs::read_dir(temp_dir).ok().into_iter().flatten().flatten().any(|entry| {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        s.starts_with(prefix) && s.to_ascii_lowercase().ends_with(".exe")
+    })
+}
+
+fn tidy_temp_in(temp_dir: &Path) {
+    let prefix = super::updater::TEMP_PREFIX;
+    let Ok(entries) = std::fs::read_dir(temp_dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if s.starts_with(prefix) && s.to_ascii_lowercase().ends_with(".exe") {
+            let path = entry.path();
+            if let Err(e) = patiently(|| std::fs::remove_file(&path)) {
+                log::debug(&format!("setup: temp installer is still there: {e}"));
+            }
+        }
+    }
+}
+
+/// At the app's start: removes the replaced binary and any downloaded temp updaters.
 pub fn tidy(dir: &Path) {
     let old = dir.join(OLD);
-    if !old.exists() {
+    let temp = std::env::temp_dir();
+    let has_old = old.exists();
+    let has_tmp = has_temp_installers(&temp);
+    if !has_old && !has_tmp {
         return;
     }
     crate::net::spawn("setup-tidy", move || {
         // Its watchdog can take a moment to end.
-        if let Err(e) = patiently(|| std::fs::remove_file(&old)) {
+        if has_old
+            && let Err(e) = patiently(|| std::fs::remove_file(&old))
+        {
             log::debug(&format!("setup: the old version is still there: {e}"));
+        }
+        if has_tmp {
+            tidy_temp_in(&temp);
         }
     });
 }
@@ -220,7 +252,7 @@ fn list(dir: &Path, size: usize) -> windows::core::Result<()> {
     write("DisplayIcon", &exe.to_string_lossy())?;
     write("InstallLocation", &dir.to_string_lossy())?;
     write("UninstallString", &format!("\"{}\" {}", exe.display(), super::UNINSTALL))?;
-    write("URLInfoAbout", "https://github.com/Rover1218/PixelPerch")?;
+    write("URLInfoAbout", "https://github.com/viettrieukhanh/DynamicSmooth")?;
     write_number("EstimatedSize", (size / 1024) as u32)?;
     write_number("NoModify", 1)?;
     write_number("NoRepair", 1)
@@ -384,5 +416,18 @@ mod tests {
         fill(&d);
         remove_files(&d, true).unwrap();
         assert!(!d.exists());
+    }
+
+    #[test]
+    fn tidy_temp_removes_downloaded_updaters_only() {
+        let d = folder("tidy-temp");
+        let updater = d.join(format!("{}v1.2.7.exe", super::super::updater::TEMP_PREFIX));
+        let keep = d.join("other-installer.exe");
+        std::fs::write(&updater, b"x").unwrap();
+        std::fs::write(&keep, b"y").unwrap();
+        tidy_temp_in(&d);
+        assert!(!updater.exists());
+        assert!(keep.exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

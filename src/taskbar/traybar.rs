@@ -385,6 +385,7 @@ impl Host {
             BarHit::Network => self.network.tooltip(),
             BarHit::Battery => String::new(),
             BarHit::Desktop => "Hiện màn hình nền".into(),
+            BarHit::AiRing => super::ai_ring_tooltip(&self.ai_rings),
         };
         let Some(anchor) = self.bars[i].part_on_screen(part) else { return };
         let mon = self.bars[i].monitor.clone();

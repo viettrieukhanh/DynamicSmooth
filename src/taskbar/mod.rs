@@ -144,6 +144,8 @@ enum Deferred {
     Mic,
     /// Active network connection changed (LAN, Wi-Fi, offline).
     Network(NetworkStatus),
+    /// AI quota snapshot updated.
+    AiQuota,
     /// A shell hook message (code, lParam).
     Shell(usize, isize),
     /// A window was cloaked or uncloaked.
@@ -245,6 +247,8 @@ struct Host {
     number_keys: Option<numkeys::NumberKeys>,
     /// Apps currently hopping after launch until their first window opens.
     hopping: HashMap<String, std::time::Instant>,
+    /// Cached AI quota rings `(short_group_label, min_pct, color)` for the Dock's circular pill.
+    ai_rings: Vec<(String, u8, crate::config::Rgba)>,
 }
 
 /// Runs `f` on the host unless it is already running; `None` when busy.
@@ -277,6 +281,7 @@ fn run(job: Deferred) {
         Deferred::Battery => slot.iter_mut().for_each(Host::refresh_battery),
         Deferred::Mic => slot.iter_mut().for_each(Host::refresh_mic),
         Deferred::Network(s) => slot.iter_mut().for_each(|h| h.refresh_network(s.clone())),
+        Deferred::AiQuota => slot.iter_mut().for_each(Host::refresh_ai_rings),
         Deferred::Shell(code, lp) => slot.iter_mut().for_each(|h| h.on_shell(code, lp)),
         Deferred::Window(w) => slot.iter_mut().for_each(|h| h.on_window(w)),
         Deferred::Close(w) => slot.iter_mut().for_each(|h| h.on_close(w)),
@@ -327,6 +332,7 @@ pub fn on_event(e: &AppEvent) {
         AppEvent::TrayChanged => run(Deferred::Tray),
         AppEvent::MicMuted(_) | AppEvent::AudioDeviceChanged => run(Deferred::Mic),
         AppEvent::NetworkChanged(s) => run(Deferred::Network(s.clone())),
+        AppEvent::AgentQuota(_) | AppEvent::AgentChanged => run(Deferred::AiQuota),
         AppEvent::Notifications(all) => {
             NOTES.with_borrow_mut(|n| *n = all.clone());
             run(Deferred::Notifications(all.clone()));
@@ -445,6 +451,7 @@ impl Host {
             over: drop::DragOver::default(),
             number_keys: None,
             hopping: HashMap::new(),
+            ai_rings: load_ai_rings(),
         };
         if mode == Mode::Real {
             // The watchdog first: from the moment Windows' bar is hidden,
@@ -599,6 +606,13 @@ impl Host {
         }
     }
 
+    fn refresh_ai_rings(&mut self) {
+        self.ai_rings = load_ai_rings();
+        if self.cfg.ai_ring {
+            self.redraw_all();
+        }
+    }
+
     pub(super) fn start_hop(&mut self, key: &str) {
         if motion_style() == crate::config::MotionStyle::Calm {
             return;
@@ -640,7 +654,7 @@ impl Host {
         let tasks = self.task_cells(i);
         let (tray, chevron) = self.tray_scene(i);
         BarScene {
-            clock: self.cfg.clock.then(|| if self.side.is_vertical() { clock::clock_text_short() } else { clock::clock_text() }),
+            clock: self.cfg.clock.then(|| if self.side.is_vertical() { clock::clock_text_short() } else { clock::clock_text_inline() }),
             accent: self.theme.accent,
             hover: self.hover.filter(|(h, _)| *h == hwnd.0 as isize).map(|(_, p)| p),
             pressed: self.pressed_hit.filter(|(h, _)| *h == hwnd.0 as isize).map(|(_, p)| p),
@@ -652,6 +666,7 @@ impl Host {
             tray,
             chevron,
             desktop: self.cfg.desktop,
+            ai_rings: self.cfg.ai_ring.then(|| self.ai_rings.iter().map(|(_, p, c)| (*p, *c)).collect()),
         }
     }
 
@@ -1137,8 +1152,53 @@ fn click(h: BarHit, tx: &EventSender) {
         BarHit::Desktop => send_keys(&[win, u16::from(b'D')]),
         BarHit::Mic => crate::controls::system::open(tray::MIC_SETTINGS),
         BarHit::Battery | BarHit::Network => tx.send(AppEvent::OpenControls),
+        BarHit::AiRing => tx.send(AppEvent::OpenAgent),
         BarHit::Task(_) | BarHit::More | BarHit::Tray(_) | BarHit::Chevron => {}
     }
+}
+
+fn short_ai_group(name: &str) -> String {
+    if name.eq_ignore_ascii_case("Gemini Models") {
+        "Gemini".into()
+    } else if name.eq_ignore_ascii_case("Claude and GPT models") {
+        "Claude/GPT".into()
+    } else if let Some(s) = name.strip_suffix(" Models").or_else(|| name.strip_suffix(" models")) {
+        s.into()
+    } else {
+        name.into()
+    }
+}
+
+pub(super) fn ai_ring_tooltip(rings: &[(String, u8, crate::config::Rgba)]) -> String {
+    if rings.is_empty() {
+        return "Hạn mức AI".into();
+    }
+    rings
+        .iter()
+        .map(|(name, pct, _)| format!("{name}: {pct}%"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn load_ai_rings() -> Vec<(String, u8, crate::config::Rgba)> {
+    let Some(q) = crate::agent::load_store().quota else {
+        return Vec::new();
+    };
+    q.groups
+        .iter()
+        .take(2)
+        .filter_map(|g| {
+            let pct = g.buckets.iter().map(|b| b.pct).min()?;
+            let col = if pct <= 10 {
+                crate::config::Rgba(0xF8, 0x71, 0x71, 0xFF)
+            } else if pct <= 25 {
+                crate::config::Rgba(0xFB, 0xBF, 0x24, 0xFF)
+            } else {
+                crate::config::Rgba(0x4A, 0xDE, 0x80, 0xFF)
+            };
+            Some((short_ai_group(&g.name), pct, col))
+        })
+        .collect()
 }
 
 impl Drop for Host {
@@ -1195,5 +1255,18 @@ mod tests {
         assert!(!same_bars(&base, &TaskbarCfg { edge: crate::config::BarEdge::Left, ..base.clone() }));
         // Turning auto-hide on or off moves windows, not the docks.
         assert!(same_bars(&base, &TaskbarCfg { autohide: false, ..base.clone() }));
+    }
+
+    #[test]
+    fn ai_ring_tooltip_formats_groups_and_fallback() {
+        let c = crate::config::Rgba(0x4A, 0xDE, 0x80, 0xFF);
+        assert_eq!(ai_ring_tooltip(&[]), "Hạn mức AI");
+        assert_eq!(short_ai_group("Gemini Models"), "Gemini");
+        assert_eq!(short_ai_group("Claude and GPT models"), "Claude/GPT");
+        assert_eq!(short_ai_group("Custom Models"), "Custom");
+        assert_eq!(
+            ai_ring_tooltip(&[(short_ai_group("Gemini Models"), 60, c), (short_ai_group("Claude and GPT models"), 100, c)]),
+            "Gemini: 60% · Claude/GPT: 100%"
+        );
     }
 }

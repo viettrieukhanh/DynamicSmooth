@@ -81,6 +81,8 @@ pub enum AppEvent {
     Run(crate::window::tray::TrayCommand),
     /// The dock's battery was clicked: open the notch's Quick Controls.
     OpenControls,
+    /// The dock's AI ring was clicked: open the Agent quota tab.
+    OpenAgent,
     /// An Antigravity hook updated `data\agent.json`.
     AgentChanged,
     /// Background `agy usage --json` quota check completed.

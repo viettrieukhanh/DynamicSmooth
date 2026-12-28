@@ -4,6 +4,7 @@
 
 pub mod identity;
 pub mod install;
+pub mod updater;
 pub mod window;
 
 use std::path::{Path, PathBuf};

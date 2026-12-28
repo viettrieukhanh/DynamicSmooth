@@ -21,7 +21,7 @@ const ACCENT_LIGHT: f32 = 150.0;
 /// Windows goes on telling of the old picture for a moment.
 const AFTER_CHANGE: Duration = Duration::from_millis(1500);
 /// How see-through the island stays.
-const TINT_ALPHA: u8 = 0xB8;
+const TINT_ALPHA: u8 = 0x8A;
 
 /// The picture looked at last, and when it was written.
 static SEEN: Mutex<Option<(String, Option<SystemTime>)>> = Mutex::new(None);
@@ -86,7 +86,7 @@ fn theme_of(bgra: &[u8]) -> Theme {
         .map(pale)
         .find(|c| lightness(*c) >= ACCENT_LIGHT && contrast_ratio(*c, dark_bg) >= 5.0)
         .unwrap_or(Rgba(0xFF, 0xFF, 0xFF, 0xFF));
-    glass(rgb(hue, s.clamp(0.22, 0.48), 0.14, 0xAC), accent)
+    glass(rgb(hue, s.clamp(0.24, 0.52), 0.13, TINT_ALPHA), accent)
 }
 
 /// Looks at the desktop's picture in the background; tells when its colours

@@ -80,13 +80,14 @@ impl RenderDevice {
         }
     }
 
-    /// Builds a 2-tier (soft ambient + tight contact) nine-grid drop shadow brush.
-    pub fn shadow_brush(&self, scale: f32, dark: bool) -> Result<(CompositionNineGridBrush, f32)> {
-        let reach = (24.0 * scale).round();
-        let corner = (16.0 * scale).round();
+    /// Builds a 2-tier (soft ambient + tight contact) nine-grid drop shadow brush
+    /// tailored to `corner_px`, with a hollow center so Liquid Glass stays clear.
+    pub fn shadow_brush(&self, scale: f32, corner_px: f32, dark: bool) -> Result<(CompositionNineGridBrush, f32, f32)> {
+        let reach = (26.0 * scale).round().max(8.0);
+        let drop_y = (reach * 0.15).round();
+        let corner = corner_px.round().max(4.0);
         let inset = reach + corner;
         let n = (inset * 2.0) as u32 + 2;
-        let strength = if dark { 0.46_f32 } else { 0.24_f32 };
 
         let half = n as f32 / 2.0;
         let edge = half - reach;
@@ -96,9 +97,7 @@ impl RenderDevice {
                 let (cx, cy) = ((x as f32 + 0.5 - half).abs(), (y as f32 + 0.5 - half).abs());
                 let (qx, qy) = (cx - edge + corner, cy - edge + corner);
                 let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner;
-                let soft = (1.0 - (d / reach + 0.12).clamp(0.0, 1.0)).powi(3) * 0.62;
-                let tight = (1.0 - (d / (reach * 0.22)).clamp(0.0, 1.0)).powi(2) * 0.30;
-                let a = ((soft + tight) * strength).clamp(0.0, 1.0);
+                let a = shadow_alpha(d, reach, corner, drop_y, scale, dark);
                 px.extend_from_slice(&[0, 0, 0, (a * 255.0).round() as u8]);
             }
         }
@@ -127,9 +126,10 @@ impl RenderDevice {
         brush.SetStretch(CompositionStretch::Fill)?;
         let nine = self.compositor.CreateNineGridBrush()?;
         nine.SetInsets(inset)?;
+        nine.SetIsCenterHollow(true)?;
         let base: CompositionBrush = brush.cast()?;
         nine.SetSource(&base)?;
-        Ok((nine, reach))
+        Ok((nine, reach, drop_y))
     }
 
     /// A premultiplied BGRA surface for D2D drawing, in physical pixels.
@@ -147,5 +147,53 @@ impl RenderDevice {
         if let Ok(dxgi) = self.d3d.cast::<IDXGIDevice3>() {
             unsafe { dxgi.Trim() };
         }
+    }
+}
+
+/// Computes smooth drop-shadow alpha at signed distance `d` from the island edge.
+fn shadow_alpha(d: f32, reach: f32, corner: f32, drop_y: f32, scale: f32, dark: bool) -> f32 {
+    let strength = if dark { 0.44_f32 } else { 0.22_f32 };
+    let span = (reach - 1.0).max(1.0);
+    let rim_hold = drop_y.min(corner * 0.45);
+    let fade_in = (corner - rim_hold).clamp(2.0 * scale, 8.0 * scale);
+    if d >= 0.0 {
+        let t = (d / span).clamp(0.0, 1.0);
+        let soft = (1.0 - t).powi(3) * (-1.6 * t * t).exp() * 0.68;
+        let tight = (1.0 - (d / (reach * 0.22)).clamp(0.0, 1.0)).powi(2) * 0.26;
+        ((soft + tight) * strength).clamp(0.0, 1.0)
+    } else {
+        let in_k = if d >= -rim_hold {
+            1.0
+        } else {
+            (1.0 + (d + rim_hold) / fade_in).clamp(0.0, 1.0).powi(2)
+        };
+        (0.94 * strength * in_k).clamp(0.0, 1.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shadow_alpha;
+
+    #[test]
+    fn shadow_alpha_vanishes_at_outer_perimeter() {
+        let reach = 26.0;
+        assert_eq!(shadow_alpha(reach - 1.0, reach, 30.0, 4.0, 1.0, true), 0.0);
+        assert_eq!(shadow_alpha(reach, reach, 12.0, 4.0, 1.0, false), 0.0);
+    }
+
+    #[test]
+    fn shadow_alpha_is_continuous_across_edge() {
+        let reach = 26.0;
+        let out = shadow_alpha(0.0, reach, 30.0, 4.0, 1.0, true);
+        let inn = shadow_alpha(-0.01, reach, 30.0, 4.0, 1.0, true);
+        assert!((out - inn).abs() < 0.01, "out={out} inn={inn}");
+    }
+
+    #[test]
+    fn shadow_alpha_vanishes_at_center_for_small_and_circle_radii() {
+        let reach = 26.0;
+        assert_eq!(shadow_alpha(-12.0, reach, 12.0, 4.0, 1.0, true), 0.0);
+        assert_eq!(shadow_alpha(-30.0, reach, 30.0, 4.0, 1.0, true), 0.0);
     }
 }

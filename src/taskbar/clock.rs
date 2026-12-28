@@ -30,6 +30,18 @@ pub fn clock_text_short() -> (String, String) {
     (time_text(TIME_NOSECONDS | TIME_NOTIMEMARKER), strip_year(&date_text(), year))
 }
 
+/// Short weekday and day ("Mon 28").
+pub fn short_day_text() -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetDateFormatEx(PCWSTR::null(), ENUM_DATE_FORMATS_FLAGS(0), None, w!("ddd d"), Some(&mut buf), PCWSTR::null()) };
+    wide_to_string(&buf, n)
+}
+
+/// Smooth-style single-line horizontal clock: ("Mon 28", "14:43").
+pub fn clock_text_inline() -> (String, String) {
+    (short_day_text(), time_text(TIME_NOSECONDS | TIME_NOTIMEMARKER))
+}
+
 /// A time of day (minutes from midnight) in the user's format.
 pub fn time_of(minute: u16) -> String {
     let t = SYSTEMTIME { wHour: minute / 60 % 24, wMinute: minute % 60, ..Default::default() };

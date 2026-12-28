@@ -473,6 +473,42 @@ impl Painter<'_> {
         let x = r.x + r.w * value.clamp(0.0, 1.0);
         self.circle(x, r.y + r.h / 2.0, (r.h / 2.0).min(8.0), self.theme.text);
     }
+
+    /// Chunky capsule pill slider matching Smooth's Quick Controls.
+    pub fn pill_slider(&mut self, r: RectF, value: f32, fill: Rgba) {
+        let rad = r.h / 2.0;
+        let light = is_light_theme(self.theme);
+        let track = if light { Rgba(0x00, 0x00, 0x00, 0x14) } else { Rgba(0xFF, 0xFF, 0xFF, 0x1A) };
+        let border = if light { Rgba(0x00, 0x00, 0x00, 0x16) } else { Rgba(0xFF, 0xFF, 0xFF, 0x18) };
+        self.round_rect(r, rad, track);
+        self.stroke_round_rect(r.inset(0.5), (rad - 0.5).max(0.0), 1.0, border);
+        let v = value.clamp(0.0, 1.0);
+        if v > 0.001 {
+            let w = (r.w * v).max(r.h.min(r.w));
+            self.round_rect(RectF { w, ..r }, rad, fill);
+        }
+    }
+
+    /// Circular progress ring centred at `(cx, cy)`, starting at 12 o'clock.
+    pub fn ring_arc(&mut self, cx: f32, cy: f32, radius: f32, width: f32, frac: f32, c: Rgba, track: Rgba) {
+        const STEPS: usize = 48;
+        let mut bg = Vec::with_capacity(STEPS + 1);
+        for i in 0..=STEPS {
+            let a = std::f32::consts::TAU * (i as f32 / STEPS as f32);
+            bg.push(Vector2 { x: cx + radius * a.cos(), y: cy + radius * a.sin() });
+        }
+        self.stroke(&bg, width, track);
+        let f = frac.clamp(0.0, 1.0);
+        if f > 0.005 {
+            let n = ((STEPS as f32 * f).round() as usize).clamp(4, STEPS);
+            let mut fg = Vec::with_capacity(n + 1);
+            for i in 0..=n {
+                let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * f * (i as f32 / n as f32);
+                fg.push(Vector2 { x: cx + radius * a.cos(), y: cy + radius * a.sin() });
+            }
+            self.stroke(&fg, width, c);
+        }
+    }
 }
 
 /// Draws without a window, for tests; a picture of it is kept in the folder

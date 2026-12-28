@@ -563,10 +563,10 @@ impl ControlsPanel {
             hits.push(HitRegion { rect: btn, action: Action::Ctl(CtlAction::SpeakerMute), drag: false });
         }
         heading(p, r, btn, "Âm lượng", has.then(|| percent(level)).as_deref());
-        let bar = RectF { x: r.x + 14.0, y: btn.y + btn.h + 6.0, w: r.w - 28.0, h: 16.0 };
+        let bar = RectF { x: r.x + 12.0, y: btn.y + btn.h + 5.0, w: r.w - 24.0, h: 20.0 };
         draw_slider(p, bar, level, has && !muted, Slider::Volume, has, hits);
         let chip_w = if has { r.w - 52.0 } else { r.w - 20.0 };
-        let chip = RectF { x: r.x + 10.0, y: bar.y + bar.h + 6.0, w: chip_w, h: 24.0 };
+        let chip = RectF { x: r.x + 10.0, y: bar.y + bar.h + 5.0, w: chip_w, h: 24.0 };
         if chip.y + chip.h > r.y + r.h {
             return;
         }
@@ -596,7 +596,7 @@ impl ControlsPanel {
         p.round_rect(ico, 14.0, fade(theme.text, 0x18));
         p.icon(GLYPH_SUN, ico, 13.0, if has { theme.text } else { theme.subtext });
         heading(p, r, ico, "Độ sáng", has.then(|| percent(level)).as_deref());
-        let bar = RectF { x: r.x + 14.0, y: ico.y + ico.h + 6.0, w: r.w - 28.0, h: 16.0 };
+        let bar = RectF { x: r.x + 12.0, y: ico.y + ico.h + 6.0, w: r.w - 24.0, h: 20.0 };
         if has {
             draw_slider(p, bar, level, true, Slider::Brightness, true, hits);
         } else {
@@ -860,7 +860,7 @@ fn draw_mixer_row(p: &mut Painter, r: RectF, app: &super::audio::AppVolume, hits
     let name_w = (r.w - (name_x - r.x) - bar_w - pct_w - 22.0).max(40.0);
     p.text(&app.name, RectF { x: name_x, y: r.y, w: name_w, h: r.h }, &TextStyle { size: 12.5, weight: 600, color: theme.text, ..TextStyle::default() });
 
-    let bar = RectF { x: r.x + r.w - pct_w - bar_w - 16.0, y: r.y + (r.h - 14.0) / 2.0, w: bar_w, h: 14.0 };
+    let bar = RectF { x: r.x + r.w - pct_w - bar_w - 16.0, y: r.y + (r.h - 18.0) / 2.0, w: bar_w, h: 18.0 };
     draw_slider(p, bar, app.volume, !app.muted, Slider::App(app.pid), true, hits);
     let pct = if app.muted { "Tắt".into() } else { percent(app.volume) };
     p.text(&pct, RectF { x: r.x + r.w - pct_w - 10.0, y: r.y, w: pct_w, h: r.h }, &TextStyle { size: 11.5, color: theme.subtext, align: Align::Right, mono: true, ..TextStyle::default() });
@@ -930,42 +930,49 @@ fn heading(p: &mut Painter, card: RectF, icon: RectF, label: &str, value: Option
 
 fn draw_slider(p: &mut Painter, bar: RectF, value: f32, live: bool, which: Slider, enabled: bool, hits: &mut Vec<HitRegion>) {
     let c = if live { p.theme.accent } else { p.theme.subtext };
-    p.slider(bar, value, c);
+    p.pill_slider(bar, value, c);
     if enabled {
         // A taller grab area than the bar; x and width must match the bar.
-        let grab = RectF { y: bar.y - 6.0, h: bar.h + 12.0, ..bar };
+        let grab = RectF { y: bar.y - 4.0, h: bar.h + 8.0, ..bar };
         hits.push(HitRegion { rect: grab, action: Action::Ctl(CtlAction::Slider(which)), drag: true });
     }
 }
 
-/// A Windows-style tile: a rounded button (split for Wi-Fi and Bluetooth)
-/// with its label underneath.
+/// A Smooth-style tile: translucent glass card with a circular icon badge
+/// (accent-filled when on) and its label underneath.
 fn draw_tile(p: &mut Painter, cell: RectF, t: &TileSpec, hits: &mut Vec<HitRegion>) {
     let theme = p.theme.clone();
     let btn = RectF { h: cell.h - LABEL_H, ..cell };
-    let (bg, fg) = match t.state {
-        TileState::On => (theme.accent, ON_ICON),
-        TileState::Off => (fade(theme.text, 0x16), theme.text),
-        TileState::Missing => (fade(theme.text, 0x08), fade(theme.subtext, 0x70)),
+    let rad = 12.0;
+    let (card_bg, badge_bg, fg) = match t.state {
+        TileState::On => (fade(theme.accent, 0x26), theme.accent, ON_ICON),
+        TileState::Off => (fade(theme.text, 0x10), fade(theme.text, 0x16), theme.text),
+        TileState::Missing => (fade(theme.text, 0x06), fade(theme.text, 0x0A), fade(theme.subtext, 0x70)),
     };
-    p.round_rect(btn, TILE_RADIUS, bg);
-    if t.state == TileState::Off {
-        let border = if crate::ui::painter::is_light_theme(&theme) {
-            Rgba(0x00, 0x00, 0x00, 0x14)
-        } else {
-            Rgba(0xFF, 0xFF, 0xFF, 0x1A)
-        };
-        p.stroke_round_rect(btn.inset(0.5), (TILE_RADIUS - 0.5).max(0.0), 1.0, border);
-    }
+    p.round_rect(btn, rad, card_bg);
+    let border = if t.state == TileState::On {
+        fade(theme.accent, 0x55)
+    } else if crate::ui::painter::is_light_theme(&theme) {
+        Rgba(0x00, 0x00, 0x00, 0x14)
+    } else {
+        Rgba(0xFF, 0xFF, 0xFF, 0x16)
+    };
+    p.stroke_round_rect(btn.inset(0.5), (rad - 0.5).max(0.0), 1.0, border);
+
     let live = t.state != TileState::Missing;
+    let badge_r = (btn.h * 0.30).clamp(11.0, 14.0);
+    let draw_badge = |p: &mut Painter, area: RectF| {
+        p.circle(area.x + area.w / 2.0, area.y + area.h / 2.0, badge_r, badge_bg);
+        p.icon(t.glyph, area, 13.0, fg);
+    };
     match t.kind {
         TileKind::Split => {
-            let split_x = btn.x + (btn.w * 0.58).round();
+            let split_x = btn.x + (btn.w * 0.62).round();
             let left = RectF { w: split_x - btn.x, ..btn };
             let right = RectF { x: split_x, w: btn.x + btn.w - split_x, ..btn };
-            p.icon(t.glyph, left, 14.0, fg);
-            p.round_rect(RectF { x: split_x, y: btn.y + 8.0, w: 1.0, h: btn.h - 16.0 }, 0.5, fade(fg, 0x40));
-            p.icon(GLYPH_CHEVRON, right, 11.0, fg);
+            draw_badge(p, left);
+            p.round_rect(RectF { x: split_x, y: btn.y + 8.0, w: 1.0, h: btn.h - 16.0 }, 0.5, fade(theme.text, 0x18));
+            p.icon(GLYPH_CHEVRON, right, 10.0, theme.subtext);
             if live {
                 hits.push(HitRegion { rect: left, action: Action::Ctl(CtlAction::Toggle(t.id)), drag: false });
                 hits.push(HitRegion { rect: right, action: Action::Ctl(CtlAction::More(t.id)), drag: false });
@@ -973,15 +980,15 @@ fn draw_tile(p: &mut Painter, cell: RectF, t: &TileSpec, hits: &mut Vec<HitRegio
         }
         TileKind::Open(chevron) => {
             if chevron {
-                p.icon(t.glyph, RectF { x: btn.x - 9.0, ..btn }, 14.0, fg);
-                p.icon(GLYPH_CHEVRON, RectF { x: btn.x + 13.0, ..btn }, 10.0, fg);
+                draw_badge(p, RectF { x: btn.x, w: btn.w - 14.0, ..btn });
+                p.icon(GLYPH_CHEVRON, RectF { x: btn.x + btn.w - 20.0, w: 16.0, ..btn }, 10.0, theme.subtext);
             } else {
-                p.icon(t.glyph, btn, 14.0, fg);
+                draw_badge(p, btn);
             }
             hits.push(HitRegion { rect: btn, action: Action::Ctl(CtlAction::More(t.id)), drag: false });
         }
         TileKind::Switch => {
-            p.icon(t.glyph, btn, 14.0, fg);
+            draw_badge(p, btn);
             if live {
                 hits.push(HitRegion { rect: btn, action: Action::Ctl(CtlAction::Toggle(t.id)), drag: false });
             }

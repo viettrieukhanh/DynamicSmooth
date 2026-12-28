@@ -21,8 +21,8 @@ pub const TRAY_W: f32 = 30.0;
 /// Battery icon and percentage, side by side (stacked on a vertical dock).
 pub const BATTERY_LEN: f32 = 62.0;
 pub const BATTERY_LEN_V: f32 = 40.0;
-/// Time over date (the short two-line clock on a vertical dock).
-pub const CLOCK_LEN: f32 = 74.0;
+/// Time over date on vertical dock, or inline "Mon 28  14:43" on horizontal dock.
+pub const CLOCK_LEN: f32 = 96.0;
 pub const CLOCK_LEN_V: f32 = 40.0;
 /// The strip that shows the desktop, at the very end.
 pub const DESKTOP_W: f32 = 16.0;
@@ -54,6 +54,8 @@ pub struct DockParts {
     pub clock: Option<RectF>,
     /// The "Show desktop" strip, when it's switched on.
     pub desktop: Option<RectF>,
+    /// Circular AI quota ring cell (and 3rd capsule island when split).
+    pub ai_ring: Option<RectF>,
 }
 
 /// What a dock holds besides Start.
@@ -68,6 +70,7 @@ pub struct Contents {
     pub battery: bool,
     pub clock: bool,
     pub desktop: bool,
+    pub ai_ring: bool,
 }
 
 /// Lays out a dock `thick` DIPs thick that may be at most `max_len` long,
@@ -79,7 +82,7 @@ pub fn layout_dock(thick: f32, max_len: f32, vertical: bool, contents: Contents,
 /// Same as `layout_dock`, optionally splitting Apps and System into two
 /// independent floating islands separated by `ISLAND_GAP`.
 pub fn layout_dock_split(thick: f32, max_len: f32, vertical: bool, contents: Contents, button: f32, split: bool) -> DockParts {
-    let Contents { search, tasks, tray, chevron, mic, network, battery, clock, desktop } = contents;
+    let Contents { search, tasks, tray, chevron, mic, network, battery, clock, desktop, ai_ring } = contents;
     let cell = |at: f32, size: f32| {
         if vertical { RectF { x: 0.0, y: at, w: thick, h: size } } else { RectF { x: at, y: 0.0, w: size, h: thick } }
     };
@@ -96,7 +99,12 @@ pub fn layout_dock_split(thick: f32, max_len: f32, vertical: bool, contents: Con
     let desktop_len = if desktop { DESKTOP_W } else { 0.0 };
     let mic_len = if mic { TRAY_W } else { 0.0 };
     let net_len = if network { TRAY_W } else { 0.0 };
-    let tail = between + if chevron { CHEVRON_W } else { 0.0 } + TRAY_W * tray as f32 + mic_len + net_len + battery_len + clock_len + desktop_len;
+    let ai_tail = if ai_ring {
+        if split { ISLAND_GAP + thick } else { thick }
+    } else {
+        0.0
+    };
+    let tail = between + if chevron { CHEVRON_W } else { 0.0 } + TRAY_W * tray as f32 + mic_len + net_len + battery_len + clock_len + desktop_len + ai_tail;
     let search_len = if search { button } else { 0.0 };
     let fixed = pad + button + search_len + tail + pad;
 
@@ -136,13 +144,26 @@ pub fn layout_dock_split(thick: f32, max_len: f32, vertical: bool, contents: Con
     let battery = battery.then(|| take(battery_len));
     let clock = clock.then(|| take(clock_len));
     let desktop = desktop.then(|| take(desktop_len));
-    let len = at + pad;
-    let islands = if let Some(ss) = sys_start {
-        vec![islands[0], cell(ss, len - ss)]
+    let (len, ai_ring, islands) = if let Some(ss) = sys_start {
+        let sys_end = at + pad;
+        if ai_ring {
+            let ai_start = sys_end + ISLAND_GAP;
+            let ai_cell = cell(ai_start, thick);
+            (ai_start + thick, Some(ai_cell), vec![islands[0], cell(ss, sys_end - ss), ai_cell])
+        } else {
+            (sys_end, None, vec![islands[0], cell(ss, sys_end - ss)])
+        }
+    } else if split && ai_ring {
+        let apps_end = at + pad;
+        let ai_start = apps_end + ISLAND_GAP;
+        let ai_cell = cell(ai_start, thick);
+        (ai_start + thick, Some(ai_cell), vec![cell(0.0, apps_end), ai_cell])
     } else {
-        vec![cell(0.0, len)]
+        let ai = ai_ring.then(|| take(thick));
+        let len = at + pad;
+        (len, ai, vec![cell(0.0, len)])
     };
-    DockParts { len, islands, start, search, tasks: task_cells, more, divider, chevron, tray: tray_cells, mic, network, battery, clock, desktop }
+    DockParts { len, islands, start, search, tasks: task_cells, more, divider, chevron, tray: tray_cells, mic, network, battery, clock, desktop, ai_ring }
 }
 
 impl DockParts {
@@ -165,6 +186,7 @@ impl DockParts {
             battery: self.battery.map(m),
             clock: self.clock.map(m),
             desktop: self.desktop.map(m),
+            ai_ring: self.ai_ring.map(m),
         }
     }
 }
@@ -174,11 +196,11 @@ mod tests {
     use super::*;
 
     /// Just the battery and the clock.
-    const ENDS: Contents = Contents { search: false, tasks: 0, tray: 0, chevron: false, mic: false, network: false, battery: true, clock: true, desktop: false };
+    const ENDS: Contents = Contents { search: false, tasks: 0, tray: 0, chevron: false, mic: false, network: false, battery: true, clock: true, desktop: false, ai_ring: false };
 
     #[test]
     fn the_show_desktop_strip_ends_the_dock() {
-        let all = Contents { search: false, tasks: 3, tray: 1, chevron: true, mic: true, network: false, battery: true, clock: true, desktop: false };
+        let all = Contents { search: false, tasks: 3, tray: 1, chevron: true, mic: true, network: false, battery: true, clock: true, desktop: false, ai_ring: false };
         let without = layout_dock(48.0, 1536.0, false, all, BUTTON_W);
         let with = layout_dock(48.0, 1536.0, false, Contents { desktop: true, ..all }, BUTTON_W);
         let d = with.desktop.expect("the strip");
@@ -195,22 +217,22 @@ mod tests {
 
     #[test]
     fn dock_is_as_long_as_its_contents() {
-        let all = Contents { search: false, tasks: 3, tray: 1, chevron: true, mic: true, network: false, battery: true, clock: true, desktop: false };
+        let all = Contents { search: false, tasks: 3, tray: 1, chevron: true, mic: true, network: false, battery: true, clock: true, desktop: false, ai_ring: false };
         let p = layout_dock(48.0, 1536.0, false, all, BUTTON_W);
-        assert_eq!(p.len, 391.0);
+        assert_eq!(p.len, 413.0);
         assert_eq!((p.start.x, p.tasks[2].x, p.divider.x, p.clock.map(|c| c.x)), (6.0, 114.0, 150.0, Some(311.0)));
         // The microphone sits between the tray icons and the battery.
         assert_eq!(p.mic.map(|m| (m.x, m.w)), Some((219.0, TRAY_W)));
         // Network sits between the microphone and the battery.
         let with_net = layout_dock(48.0, 1536.0, false, Contents { network: true, ..all }, BUTTON_W);
-        assert_eq!(with_net.len, 391.0 + TRAY_W);
+        assert_eq!(with_net.len, 413.0 + TRAY_W);
         assert_eq!(with_net.network.map(|n| (n.x, n.w)), Some((249.0, TRAY_W)));
         assert_eq!(with_net.battery.map(|b| b.x), Some(249.0 + TRAY_W));
         // Without the clock it ends after the battery.
         let p = layout_dock(48.0, 1536.0, false, Contents { clock: false, ..all }, BUTTON_W);
         assert_eq!((p.len, p.clock), (317.0, None));
         let p = layout_dock(48.0, 1536.0, false, Contents { mic: false, ..all }, BUTTON_W);
-        assert_eq!((p.len, p.mic), (361.0, None));
+        assert_eq!((p.len, p.mic), (383.0, None));
     }
 
     #[test]
@@ -264,7 +286,7 @@ mod tests {
 
     #[test]
     fn split_dock_separates_apps_and_system_into_two_islands() {
-        let all = Contents { search: true, tasks: 3, tray: 1, chevron: true, mic: true, network: true, battery: true, clock: true, desktop: false };
+        let all = Contents { search: true, tasks: 3, tray: 1, chevron: true, mic: true, network: true, battery: true, clock: true, desktop: false, ai_ring: false };
         let p = layout_dock_split(48.0, 1536.0, false, all, BUTTON_W, true);
         assert_eq!(p.islands.len(), 2);
         assert_eq!(p.divider.w, 0.0);
@@ -274,5 +296,15 @@ mod tests {
 
         let apps_only = layout_dock_split(48.0, 1536.0, false, Contents { tasks: 2, ..Contents::default() }, BUTTON_W, true);
         assert_eq!(apps_only.islands.len(), 1);
+    }
+
+    #[test]
+    fn split_dock_adds_circular_ai_ring_island() {
+        let c = Contents { search: false, tasks: 2, tray: 0, chevron: false, mic: false, network: true, battery: false, clock: true, desktop: false, ai_ring: true };
+        let p = layout_dock_split(58.0, 1536.0, false, c, BUTTON_W, true);
+        assert_eq!(p.islands.len(), 3);
+        let ring_isle = p.islands[2];
+        assert_eq!((ring_isle.w, ring_isle.h), (58.0, 58.0));
+        assert_eq!(p.ai_ring, Some(ring_isle));
     }
 }

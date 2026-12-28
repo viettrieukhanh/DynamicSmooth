@@ -14,7 +14,7 @@
 //! Size, offset and corner radius are animated by the compositor itself
 //! (spring animations), so the app does no per-frame work.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Once;
 use std::time::Instant;
 
@@ -24,8 +24,9 @@ use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     AnimationIterationBehavior, CompositionBatchTypes, CompositionBrush, CompositionDrawingSurface, CompositionGeometry,
-    CompositionPropertySet, CompositionRoundedRectangleGeometry, CompositionShape, CompositionSpriteShape, CompositionStretch,
-    Compositor, ContainerVisual, ShapeVisual, SpriteVisual, Vector2KeyFrameAnimation, Vector3KeyFrameAnimation,
+    CompositionNineGridBrush, CompositionPropertySet, CompositionRoundedRectangleGeometry, CompositionShape,
+    CompositionSpriteShape, CompositionStretch, Compositor, ContainerVisual, ShapeVisual, SpriteVisual,
+    Vector2KeyFrameAnimation, Vector3KeyFrameAnimation,
 };
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -52,9 +53,14 @@ struct ShadowHost {
     hwnd: HWND,
     _target: DesktopWindowTarget,
     root: ContainerVisual,
+    dev: RenderDevice,
+    brushes: HashMap<u32, CompositionNineGridBrush>,
+    cur: [u32; 3],
     s1: SpriteVisual,
     s2: SpriteVisual,
+    s3: SpriteVisual,
     reach: f32,
+    drop_y: f32,
     origin: (i32, i32),
     main_origin: (i32, i32),
     scale: f32,
@@ -108,24 +114,31 @@ impl ShadowHost {
         root.SetRelativeSizeAdjustment(Vector2 { x: 1.0, y: 1.0 })?;
         target.SetRoot(&root)?;
 
-        let (nine, reach) = dev.shadow_brush(scale, dark)?;
+        let reach = (26.0 * scale).round().max(8.0);
+        let drop_y = (reach * 0.15).round();
         let s1 = c.CreateSpriteVisual()?;
-        s1.SetBrush(&nine)?;
         s1.SetIsVisible(false)?;
         let s2 = c.CreateSpriteVisual()?;
-        s2.SetBrush(&nine)?;
         s2.SetIsVisible(false)?;
+        let s3 = c.CreateSpriteVisual()?;
+        s3.SetIsVisible(false)?;
         let kids = root.Children()?;
         kids.InsertAtTop(&s1)?;
         kids.InsertAtTop(&s2)?;
+        kids.InsertAtTop(&s3)?;
 
         Ok(Self {
             hwnd,
             _target: target,
             root,
+            dev: dev.clone(),
+            brushes: HashMap::new(),
+            cur: [0; 3],
             s1,
             s2,
+            s3,
             reach,
+            drop_y,
             origin: (0, 0),
             main_origin: (0, 0),
             scale,
@@ -134,26 +147,63 @@ impl ShadowHost {
         })
     }
 
-    fn set_theme(&mut self, dev: &RenderDevice, dark: bool) -> Result<()> {
+    fn ensure_brush(&mut self, slot: usize, size: Vector2, radius: f32) -> Result<()> {
+        let key = radius.min(size.x * 0.5).min(size.y * 0.5).round().max(4.0) as u32;
+        if self.cur[slot] == key {
+            return Ok(());
+        }
+        if !self.brushes.contains_key(&key) {
+            if self.brushes.len() >= 16 {
+                self.brushes.clear();
+            }
+            let (nine, reach, drop_y) = self.dev.shadow_brush(self.scale, key as f32, self.dark)?;
+            self.reach = reach;
+            self.drop_y = drop_y;
+            self.brushes.insert(key, nine);
+        }
+        let brush = &self.brushes[&key];
+        match slot {
+            0 => self.s1.SetBrush(brush)?,
+            1 => self.s2.SetBrush(brush)?,
+            _ => self.s3.SetBrush(brush)?,
+        }
+        self.cur[slot] = key;
+        Ok(())
+    }
+
+    fn set_theme(&mut self, dark: bool) -> Result<()> {
         if self.dark == dark {
             return Ok(());
         }
         self.dark = dark;
-        let (nine, reach) = dev.shadow_brush(self.scale, dark)?;
-        self.reach = reach;
-        self.s1.SetBrush(&nine)?;
-        self.s2.SetBrush(&nine)?;
+        self.brushes.clear();
+        for slot in 0..3 {
+            let key = self.cur[slot];
+            if key != 0 {
+                if !self.brushes.contains_key(&key) {
+                    let (nine, reach, drop_y) = self.dev.shadow_brush(self.scale, key as f32, dark)?;
+                    self.reach = reach;
+                    self.drop_y = drop_y;
+                    self.brushes.insert(key, nine);
+                }
+                let brush = &self.brushes[&key];
+                match slot {
+                    0 => self.s1.SetBrush(brush)?,
+                    1 => self.s2.SetBrush(brush)?,
+                    _ => self.s3.SetBrush(brush)?,
+                }
+            }
+        }
         Ok(())
     }
 
     fn sprite_geom(&self, size: Vector2, offset: Vector2) -> (Vector2, Vector3) {
         let r = self.reach;
-        let drop_y = (r * 0.18).round();
         let dx = (self.main_origin.0 - self.origin.0) as f32;
         let dy = (self.main_origin.1 - self.origin.1) as f32;
         (
             Vector2 { x: size.x + 2.0 * r, y: size.y + 2.0 * r },
-            Vector3 { x: offset.x + dx - r, y: offset.y + dy - r + drop_y, z: 0.0 },
+            Vector3 { x: offset.x + dx - r, y: offset.y + dy - r + self.drop_y, z: 0.0 },
         )
     }
 }
@@ -173,6 +223,12 @@ pub struct IslandVisual {
     tint2: SpriteVisual,
     rim2: ShapeVisual,
     rim_shape2: CompositionSpriteShape,
+    island3: ContainerVisual,
+    geometry3: CompositionRoundedRectangleGeometry,
+    backdrop3: SpriteVisual,
+    tint3: SpriteVisual,
+    rim3: ShapeVisual,
+    rim_shape3: CompositionSpriteShape,
     multi: bool,
     hl_layer: ContainerVisual,
     content: SpriteVisual,
@@ -204,6 +260,7 @@ pub struct IslandVisual {
     motion: Motion,
     anim1: [Animated; 5],
     anim2: [Animated; 5],
+    anim3: [Animated; 5],
     lifted: f32,
     pressed: bool,
     shadow: Option<ShadowHost>,
@@ -334,6 +391,13 @@ impl IslandVisual {
         island2.SetIsVisible(false)?;
         root.Children()?.InsertAtTop(&island2)?;
 
+        let island3 = c.CreateContainerVisual()?;
+        let geometry3 = c.CreateRoundedRectangleGeometry()?;
+        let clip3 = c.CreateGeometricClipWithGeometry(&geometry3)?;
+        island3.SetClip(&clip3)?;
+        island3.SetIsVisible(false)?;
+        root.Children()?.InsertAtTop(&island3)?;
+
         let full = Vector2 { x: 1.0, y: 1.0 };
         let backdrop = c.CreateSpriteVisual()?;
         backdrop.SetRelativeSizeAdjustment(full)?;
@@ -343,12 +407,21 @@ impl IslandVisual {
         backdrop2.SetRelativeSizeAdjustment(full)?;
         let tint2 = c.CreateSpriteVisual()?;
         tint2.SetRelativeSizeAdjustment(full)?;
+        let backdrop3 = c.CreateSpriteVisual()?;
+        backdrop3.SetRelativeSizeAdjustment(full)?;
+        let tint3 = c.CreateSpriteVisual()?;
+        tint3.SetRelativeSizeAdjustment(full)?;
         let (rim, rim_shape) = make_rim(c, &geometry)?;
         let (rim2, rim_shape2) = make_rim(c, &geometry2)?;
+        let (rim3, rim_shape3) = make_rim(c, &geometry3)?;
         let kids2 = island2.Children()?;
         kids2.InsertAtTop(&backdrop2)?;
         kids2.InsertAtTop(&tint2)?;
         kids2.InsertAtTop(&rim2)?;
+        let kids3 = island3.Children()?;
+        kids3.InsertAtTop(&backdrop3)?;
+        kids3.InsertAtTop(&tint3)?;
+        kids3.InsertAtTop(&rim3)?;
         let content = c.CreateSpriteVisual()?;
         let hl_layer = c.CreateContainerVisual()?;
         let hl = c.CreateSpriteVisual()?;
@@ -403,6 +476,12 @@ impl IslandVisual {
             tint2,
             rim2,
             rim_shape2,
+            island3,
+            geometry3,
+            backdrop3,
+            tint3,
+            rim3,
+            rim_shape3,
             multi: false,
             hl_layer,
             content,
@@ -424,6 +503,7 @@ impl IslandVisual {
             motion: Motion::default(),
             anim1: [Animated::new(0.0); 5],
             anim2: [Animated::new(0.0); 5],
+            anim3: [Animated::new(0.0); 5],
             lifted: 0.0,
             pressed: false,
             shadow: None,
@@ -485,7 +565,7 @@ impl IslandVisual {
     }
 
     pub fn shadow_reach_px(&self) -> i32 {
-        self.shadow.as_ref().map_or(0, |s| s.reach.ceil() as i32)
+        self.shadow.as_ref().map_or(0, |s| (s.reach + s.drop_y).ceil() as i32)
     }
 
     pub fn sync_shadow(&mut self, main_rect: RectI, shadow_bounds: RectI, show: bool) -> Result<()> {
@@ -507,9 +587,9 @@ impl IslandVisual {
         Ok(())
     }
 
-    pub fn refresh_shadow_theme(&mut self, dev: &RenderDevice, theme: &Theme) -> Result<()> {
+    pub fn refresh_shadow_theme(&mut self, _dev: &RenderDevice, theme: &Theme) -> Result<()> {
         if let Some(sh) = &mut self.shadow {
-            sh.set_theme(dev, !is_light_theme(theme))?;
+            sh.set_theme(!is_light_theme(theme))?;
         }
         Ok(())
     }
@@ -520,16 +600,19 @@ impl IslandVisual {
         let rim_brush = c.CreateLinearGradientBrush()?;
         rim_brush.SetStartPoint(Vector2 { x: 0.0, y: 0.0 })?;
         rim_brush.SetEndPoint(Vector2 { x: 0.0, y: 1.0 })?;
+        let mix_ch = |a: u8, b: u8, k: f32| (a as f32 + (b as f32 - a as f32) * k).round() as u8;
         let (r_top, r_bot) = if light {
-            (Rgba(0xFF, 0xFF, 0xFF, 0xC0), Rgba(0x00, 0x00, 0x00, 0x22))
+            (Rgba(0xFF, 0xFF, 0xFF, 0xC8), Rgba(0x00, 0x00, 0x00, 0x20))
         } else {
-            (Rgba(0xFF, 0xFF, 0xFF, 0x38), Rgba(0xFF, 0xFF, 0xFF, 0x10))
+            let rim_rgb = Rgba(mix_ch(0xFF, t.accent.0, 0.28), mix_ch(0xFF, t.accent.1, 0.28), mix_ch(0xFF, t.accent.2, 0.28), 0x4C);
+            (rim_rgb, Rgba(rim_rgb.0, rim_rgb.1, rim_rgb.2, 0x16))
         };
         rim_brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, color(r_top))?)?;
         rim_brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, color(r_bot))?)?;
         let rim_comp: CompositionBrush = rim_brush.cast()?;
         self.rim_shape.SetStrokeBrush(&rim_comp)?;
         self.rim_shape2.SetStrokeBrush(&rim_comp)?;
+        self.rim_shape3.SetStrokeBrush(&rim_comp)?;
 
         match t.backdrop {
             // Transparency effects off: Windows would paint the blur as a flat
@@ -540,6 +623,8 @@ impl IslandVisual {
                 self.tint.SetBrush(&tint)?;
                 self.backdrop2.SetBrush(None::<&CompositionBrush>)?;
                 self.tint2.SetBrush(&tint)?;
+                self.backdrop3.SetBrush(None::<&CompositionBrush>)?;
+                self.tint3.SetBrush(&tint)?;
                 self.shoulders.set_brushes(&tint, None)?;
             }
             Backdrop::Glass => {
@@ -551,8 +636,8 @@ impl IslandVisual {
                     )
                 } else {
                     (
-                        Rgba(t.tint.0.saturating_add(8), t.tint.1.saturating_add(8), t.tint.2.saturating_add(10), t.tint.3),
-                        Rgba(t.tint.0.saturating_sub(5), t.tint.1.saturating_sub(5), t.tint.2.saturating_sub(4), t.tint.3.saturating_add(14).min(248)),
+                        Rgba(t.tint.0.saturating_add(8), t.tint.1.saturating_add(8), t.tint.2.saturating_add(10), t.tint.3.saturating_sub(8)),
+                        Rgba(t.tint.0.saturating_sub(5), t.tint.1.saturating_sub(5), t.tint.2.saturating_sub(4), t.tint.3.saturating_add(10).min(244)),
                     )
                 };
                 let grad = c.CreateLinearGradientBrush()?;
@@ -566,6 +651,8 @@ impl IslandVisual {
                 self.tint.SetBrush(&tint)?;
                 self.backdrop2.SetBrush(&back)?;
                 self.tint2.SetBrush(&tint)?;
+                self.backdrop3.SetBrush(&back)?;
+                self.tint3.SetBrush(&tint)?;
                 self.shoulders.set_brushes(&back, Some(&solid_tint))?;
             }
             Backdrop::Solid => {
@@ -574,6 +661,8 @@ impl IslandVisual {
                 self.tint.SetBrush(None::<&CompositionBrush>)?;
                 self.backdrop2.SetBrush(&back)?;
                 self.tint2.SetBrush(None::<&CompositionBrush>)?;
+                self.backdrop3.SetBrush(&back)?;
+                self.tint3.SetBrush(None::<&CompositionBrush>)?;
                 self.shoulders.set_brushes(&back, None)?;
             }
         }
@@ -627,9 +716,10 @@ impl IslandVisual {
         let vel_size = Vector2 { x: vw, y: vh };
         let c = &self.dev_compositor;
 
-        if let Some(sh_host) = &self.shadow {
+        if let Some(sh_host) = self.shadow.as_mut() {
             sh_host.s1.SetIsVisible(hang.is_none())?;
             if hang.is_none() {
+                sh_host.ensure_brush(0, size, radius)?;
                 let (sh_sz, sh_off) = sh_host.sprite_geom(size, offset);
                 if let Some(sp) = sp {
                     sh_host.s1.StartAnimation(&HSTRING::from("Size"), &spring2(c, sp, sh_sz, vel_size)?)?;
@@ -674,7 +764,7 @@ impl IslandVisual {
         Ok(())
     }
 
-    /// Positions 1 or 2 independent floating glass islands in window px.
+    /// Positions 1, 2, or 3 independent floating glass islands in window px.
     pub fn set_islands(&mut self, panes: &[(Vector2, Vector2, f32)], animate: bool) -> Result<()> {
         let Some(&(size1, off1, rad1)) = panes.first() else { return Ok(()) };
         self.set_shape(size1, off1, rad1, None, 0.0, animate)?;
@@ -682,7 +772,9 @@ impl IslandVisual {
         let Some(&(size2, off2, rad2)) = panes.get(1) else {
             if let Some(sh) = &self.shadow {
                 let _ = sh.s2.SetIsVisible(false);
+                let _ = sh.s3.SetIsVisible(false);
             }
+            let _ = self.island3.SetIsVisible(false);
             return self.island2.SetIsVisible(false);
         };
         self.island2.SetIsVisible(true)?;
@@ -700,8 +792,9 @@ impl IslandVisual {
         let vel_size = Vector2 { x: vw, y: vh };
         let c = &self.dev_compositor;
 
-        if let Some(sh_host) = &self.shadow {
+        if let Some(sh_host) = self.shadow.as_mut() {
             sh_host.s2.SetIsVisible(true)?;
+            sh_host.ensure_brush(1, size2, rad2)?;
             let (sh_sz, sh_off) = sh_host.sprite_geom(size2, off2);
             if let Some(sp) = sp {
                 sh_host.s2.StartAnimation(&HSTRING::from("Size"), &spring2(c, sp, sh_sz, vel_size)?)?;
@@ -714,7 +807,13 @@ impl IslandVisual {
             }
         }
 
-        let Some(sp) = sp else {
+        if let Some(sp) = sp {
+            self.island2.StartAnimation(&HSTRING::from("Size"), &spring2(c, sp, size2, vel_size)?)?;
+            self.island2.StartAnimation(&HSTRING::from("Offset"), &spring3(c, sp, off3, vel_off3)?)?;
+            self.geometry2.StartAnimation(&HSTRING::from("Size"), &spring2(c, sp, size2, vel_size)?)?;
+            self.geometry2.StartAnimation(&HSTRING::from("Offset"), &at_once2(c, Vector2::default())?)?;
+            self.geometry2.StartAnimation(&HSTRING::from("CornerRadius"), &spring2(c, sp, r, Vector2::default())?)?;
+        } else {
             self.island2.SetSize(size2)?;
             self.island2.SetOffset(off3)?;
             self.geometry2.SetSize(size2)?;
@@ -724,13 +823,61 @@ impl IslandVisual {
             self.island2.StartAnimation(&HSTRING::from("Offset"), &at_once3(c, off3)?)?;
             self.geometry2.StartAnimation(&HSTRING::from("Size"), &at_once2(c, size2)?)?;
             self.geometry2.StartAnimation(&HSTRING::from("Offset"), &at_once2(c, Vector2::default())?)?;
-            return self.geometry2.StartAnimation(&HSTRING::from("CornerRadius"), &at_once2(c, r)?);
+            self.geometry2.StartAnimation(&HSTRING::from("CornerRadius"), &at_once2(c, r)?)?;
+        }
+
+        let Some(&(size3, off3_p, rad3)) = panes.get(2) else {
+            if let Some(sh) = &self.shadow {
+                let _ = sh.s3.SetIsVisible(false);
+            }
+            return self.island3.SetIsVisible(false);
         };
-        self.island2.StartAnimation(&HSTRING::from("Size"), &spring2(c, sp, size2, vel_size)?)?;
-        self.island2.StartAnimation(&HSTRING::from("Offset"), &spring3(c, sp, off3, vel_off3)?)?;
-        self.geometry2.StartAnimation(&HSTRING::from("Size"), &spring2(c, sp, size2, vel_size)?)?;
-        self.geometry2.StartAnimation(&HSTRING::from("Offset"), &at_once2(c, Vector2::default())?)?;
-        self.geometry2.StartAnimation(&HSTRING::from("CornerRadius"), &spring2(c, sp, r, Vector2::default())?)
+        self.island3.SetIsVisible(true)?;
+        let off3_v = Vector3 { x: off3_p.x, y: off3_p.y, z: 0.0 };
+        let r3 = Vector2 { x: rad3, y: rad3 };
+        let growing3 = size3.x >= self.anim3[2].at(now).0;
+        let sp3 = animate.then(|| if growing3 { self.motion.panel() } else { self.motion.retreat() });
+        let vx3 = self.anim3[0].go(now, off3_p.x, sp3);
+        let vy3 = self.anim3[1].go(now, off3_p.y, sp3);
+        let vw3 = self.anim3[2].go(now, size3.x, sp3);
+        let vh3 = self.anim3[3].go(now, size3.y, sp3);
+        let _vr3 = self.anim3[4].go(now, rad3, sp3);
+        let vel_off3_v = Vector3 { x: vx3, y: vy3, z: 0.0 };
+        let vel_size3 = Vector2 { x: vw3, y: vh3 };
+
+        if let Some(sh_host) = self.shadow.as_mut() {
+            sh_host.s3.SetIsVisible(true)?;
+            sh_host.ensure_brush(2, size3, rad3)?;
+            let (sh_sz, sh_off) = sh_host.sprite_geom(size3, off3_p);
+            if let Some(sp) = sp3 {
+                sh_host.s3.StartAnimation(&HSTRING::from("Size"), &spring2(c, sp, sh_sz, vel_size3)?)?;
+                sh_host.s3.StartAnimation(&HSTRING::from("Offset"), &spring3(c, sp, sh_off, vel_off3_v)?)?;
+            } else {
+                sh_host.s3.SetSize(sh_sz)?;
+                sh_host.s3.SetOffset(sh_off)?;
+                sh_host.s3.StartAnimation(&HSTRING::from("Size"), &at_once2(c, sh_sz)?)?;
+                sh_host.s3.StartAnimation(&HSTRING::from("Offset"), &at_once3(c, sh_off)?)?;
+            }
+        }
+
+        if let Some(sp) = sp3 {
+            self.island3.StartAnimation(&HSTRING::from("Size"), &spring2(c, sp, size3, vel_size3)?)?;
+            self.island3.StartAnimation(&HSTRING::from("Offset"), &spring3(c, sp, off3_v, vel_off3_v)?)?;
+            self.geometry3.StartAnimation(&HSTRING::from("Size"), &spring2(c, sp, size3, vel_size3)?)?;
+            self.geometry3.StartAnimation(&HSTRING::from("Offset"), &at_once2(c, Vector2::default())?)?;
+            self.geometry3.StartAnimation(&HSTRING::from("CornerRadius"), &spring2(c, sp, r3, Vector2::default())?)
+        } else {
+            self.island3.SetSize(size3)?;
+            self.island3.SetOffset(off3_v)?;
+            self.geometry3.SetSize(size3)?;
+            self.geometry3.SetOffset(Vector2::default())?;
+            self.geometry3.SetCornerRadius(r3)?;
+            self.island3.StartAnimation(&HSTRING::from("Size"), &at_once2(c, size3)?)?;
+            self.island3.StartAnimation(&HSTRING::from("Offset"), &at_once3(c, off3_v)?)?;
+            self.geometry3.StartAnimation(&HSTRING::from("Size"), &at_once2(c, size3)?)?;
+            self.geometry3.StartAnimation(&HSTRING::from("Offset"), &at_once2(c, Vector2::default())?)?;
+            self.geometry3.StartAnimation(&HSTRING::from("CornerRadius"), &at_once2(c, r3)?)
+        }
     }
 
     /// Moves the hover highlight to `r` (physical px, window coordinates),

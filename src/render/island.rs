@@ -657,11 +657,11 @@ impl IslandVisual {
         let stops = rim_brush.ColorStops()?;
         if light {
             let white = |a: u8| color(Rgba(0xFF, 0xFF, 0xFF, a));
-            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, white(0xEE))?)?;
-            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.32, white(0x52))?)?;
-            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.55, color(Rgba(0x00, 0x00, 0x00, 0x16)))?)?;
-            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.78, white(0x46))?)?;
-            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, white(0xCC))?)?;
+            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, white(0xDC))?)?;
+            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.28, white(0x4C))?)?;
+            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.50, color(Rgba(0x00, 0x00, 0x00, 0x16)))?)?;
+            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.72, white(0x4C))?)?;
+            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, white(0xDC))?)?;
         } else {
             let edge = |a: u8| {
                 color(Rgba(
@@ -671,11 +671,11 @@ impl IslandVisual {
                     a,
                 ))
             };
-            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, edge(0x8C))?)?;
-            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.28, edge(0x26))?)?;
-            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.52, edge(0x10))?)?;
-            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.76, edge(0x22))?)?;
-            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, edge(0x64))?)?;
+            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, edge(0x78))?)?;
+            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.26, edge(0x24))?)?;
+            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.50, edge(0x10))?)?;
+            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.74, edge(0x24))?)?;
+            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, edge(0x78))?)?;
         }
         let rim_comp: CompositionBrush = rim_brush.cast()?;
         self.rim_src = Some(rim_comp);

@@ -204,6 +204,7 @@ impl Host {
             let icon = self.icons.get(&self.dev, &g.key, &sources, px);
             let large = if self.cfg.zoom { self.icons.get(&self.dev, &g.key, &sources, large_px) } else { None };
             let unread = if self.cfg.badges { self.badges.count(&self.app_ids(g)) } else { 0 };
+            let muted = !g.windows.is_empty() && self.is_group_muted(g);
             out.push(TaskCell {
                 icon,
                 large,
@@ -211,6 +212,7 @@ impl Host {
                 running: !g.windows.is_empty(),
                 active: active.is_some_and(|a| g.windows.contains(&a)),
                 flashing: g.flashing,
+                muted,
                 hop: self.hop_dip(&g.key),
             });
         }

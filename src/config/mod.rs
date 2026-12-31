@@ -180,11 +180,11 @@ const INK: Rgba = Rgba(0x1C, 0x1C, 0x1E, 0xFF);
 const INK_DIM: Rgba = Rgba(0x1C, 0x1C, 0x1E, 0x99);
 
 impl Default for Theme {
-    /// A dark glass theme; user themes fill missing fields from this.
+    /// A Liquid Glass dark theme; user themes fill missing fields from this.
     fn default() -> Self {
         Self {
             backdrop: Backdrop::Glass,
-            tint: Rgba(0x16, 0x18, 0x1E, 0x84),
+            tint: Rgba(0x16, 0x18, 0x1E, 0x3C),
             text: WHITE,
             subtext: WHITE_DIM,
             accent: ACCENT,
@@ -234,7 +234,7 @@ fn wallpaper_theme() -> Theme {
 /// In the order Settings shows them.
 fn builtin_themes() -> [(&'static str, Theme); 10] {
     let solid = |tint| Theme { backdrop: Backdrop::Solid, tint, ..Theme::default() };
-    let glass = |(r, g, b), accent| Theme { tint: Rgba(r, g, b, 0xB8), accent, ..Theme::default() };
+    let glass = |(r, g, b), accent| Theme { tint: Rgba(r, g, b, 0x62), accent, ..Theme::default() };
     [
         (WALLPAPER_THEME, wallpaper_theme()),
         ("glass", Theme::default()),
@@ -244,7 +244,7 @@ fn builtin_themes() -> [(&'static str, Theme); 10] {
             "light",
             Theme {
                 backdrop: Backdrop::Glass,
-                tint: Rgba(0xF5, 0xF7, 0xFA, 0xBA),
+                tint: Rgba(0xF5, 0xF7, 0xFA, 0x62),
                 text: INK,
                 subtext: INK_DIM,
                 accent: Rgba(0x00, 0x7A, 0xFF, 0xFF),

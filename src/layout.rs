@@ -99,20 +99,31 @@ pub enum SizeClass {
     Level,
     /// A brief popup with two lines of text (a notification).
     Popup,
+    /// Wider two-line interactive approval card for Agent `PreToolUse`.
+    Approval,
     Expanded,
 }
 
 impl SizeClass {
-    pub const ALL: [SizeClass; 6] = [SizeClass::Slim, SizeClass::Idle, SizeClass::Collapsed, SizeClass::Level, SizeClass::Popup, SizeClass::Expanded];
+    pub const ALL: [SizeClass; 7] = [
+        SizeClass::Slim,
+        SizeClass::Idle,
+        SizeClass::Collapsed,
+        SizeClass::Level,
+        SizeClass::Popup,
+        SizeClass::Approval,
+        SizeClass::Expanded,
+    ];
 
     pub fn is_popup(self) -> bool {
-        matches!(self, SizeClass::Level | SizeClass::Popup)
+        matches!(self, SizeClass::Level | SizeClass::Popup | SizeClass::Approval)
     }
 }
 
 /// Popup sizes, never wider than the open island.
-const LEVEL_SIZE: (f32, f32) = (230.0, 38.0);
+const LEVEL_SIZE: (f32, f32) = (264.0, 44.0);
 const POPUP_SIZE: (f32, f32) = (380.0, 60.0);
+const APPROVAL_SIZE: (f32, f32) = (480.0, 108.0);
 /// The idle island's body, without shoulders.
 const IDLE_WIDTH: f32 = 196.0;
 const IDLE_HEIGHT: f32 = 30.0;
@@ -125,8 +136,12 @@ pub fn island_size_dip(cfg: &IslandCfg, size: SizeClass) -> (f32, f32) {
         SizeClass::Slim => (cfg.slim_w, cfg.slim_h),
         SizeClass::Idle => ((IDLE_WIDTH + 2.0 * shoulder_dip(cfg, size)).min(cfg.collapsed_w), IDLE_HEIGHT.min(cfg.collapsed_h)),
         SizeClass::Collapsed => (cfg.collapsed_w, cfg.collapsed_h),
-        SizeClass::Level | SizeClass::Popup => {
-            let (w, h) = if size == SizeClass::Level { LEVEL_SIZE } else { POPUP_SIZE };
+        SizeClass::Level | SizeClass::Popup | SizeClass::Approval => {
+            let (w, h) = match size {
+                SizeClass::Level => LEVEL_SIZE,
+                SizeClass::Approval => APPROVAL_SIZE,
+                _ => POPUP_SIZE,
+            };
             ((w + 2.0 * shoulder_dip(cfg, size)).min(cfg.expanded_w), h)
         }
         SizeClass::Expanded => (cfg.expanded_w.max(OPEN_WIDTH_MIN), cfg.expanded_h),
@@ -171,7 +186,7 @@ pub fn corner_radius(cfg: &IslandCfg, size: SizeClass, scale: f32) -> f32 {
     let (_, h) = island_size_dip(cfg, size);
     let r = match size {
         SizeClass::Slim | SizeClass::Idle | SizeClass::Collapsed => cfg.radius_collapsed,
-        SizeClass::Level | SizeClass::Popup | SizeClass::Expanded => cfg.radius_expanded,
+        SizeClass::Level | SizeClass::Popup | SizeClass::Approval | SizeClass::Expanded => cfg.radius_expanded,
     };
     r.min(h / 2.0) * scale
 }
@@ -252,10 +267,10 @@ mod tests {
     #[test]
     fn popups_are_smaller_than_the_open_island_and_a_level_smallest() {
         let cfg = IslandCfg { shape: Shape::Floating, ..IslandCfg::default() };
-        assert_eq!(island_size_dip(&cfg, SizeClass::Level), (230.0, 38.0));
+        assert_eq!(island_size_dip(&cfg, SizeClass::Level), (264.0, 44.0));
         assert_eq!(island_size_dip(&cfg, SizeClass::Popup), (380.0, 60.0));
         // A hanging notch's shoulders come on top.
-        assert_eq!(island_size_dip(&IslandCfg::default(), SizeClass::Level).0, 254.0);
+        assert_eq!(island_size_dip(&IslandCfg::default(), SizeClass::Level).0, 288.0);
     }
 
     #[test]

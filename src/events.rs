@@ -52,6 +52,8 @@ pub enum AppEvent {
     ConfigError(crate::config::ConfigError),
     /// Master volume changed (0..=1).
     Volume { level: f32, muted: bool },
+    /// Per-app volume adjusted by scrolling a Dock icon (shown on the top pill).
+    AppVolume { app: String, level: f32, muted: bool },
     MicMuted(bool),
     CapsLock(bool),
     Brightness(u8),
@@ -85,6 +87,8 @@ pub enum AppEvent {
     OpenAgent,
     /// An Antigravity hook updated `data\agent.json`.
     AgentChanged,
+    /// An interactive `PreToolUse` approval request arrived from `--agent-hook`.
+    AgentApproval(crate::agent::approval::PendingApproval),
     /// Background `agy usage --json` quota check completed.
     AgentQuota(Result<crate::agent::QuotaSnapshot, String>),
     /// A file was loaded for the preview.

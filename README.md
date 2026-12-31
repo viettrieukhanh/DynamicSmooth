@@ -1,24 +1,24 @@
 <div align="center">
 
-<img src="package/content/Assets/logo.png" width="88" alt="DynamicSmooth logo">
+<img src="package/content/Assets/logo.png" width="88" alt="Vellun logo">
 
-# DynamicSmooth
+# Vellun
 
-**Dynamic Island & Liquid Glass Dock tiếng Việt cho Windows 11 — kết hợp từ PixelPerch và Smooth.**
+**Dynamic Island & Liquid Glass Dock tiếng Việt cho Windows 11 — xây dựng từ PixelPerch và Smooth.**
 
-[![Latest release](https://img.shields.io/github/v/release/viettrieukhanh/DynamicSmooth)](https://github.com/viettrieukhanh/DynamicSmooth/releases/latest)
+[![Latest release](https://img.shields.io/github/v/release/viettrieukhanh/Vellun)](https://github.com/viettrieukhanh/Vellun/releases/latest)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue)](LICENSE)
 ![Windows 11](https://img.shields.io/badge/Windows-11-0078D4)
 
-### [⬇ Tải DynamicSmooth-Setup.exe](https://github.com/viettrieukhanh/DynamicSmooth/releases/latest/download/DynamicSmooth-Setup.exe)
+### [⬇ Tải Vellun-Setup.exe](https://github.com/viettrieukhanh/Vellun/releases/latest/download/Vellun-Setup.exe)
 
 </div>
 
-**DynamicSmooth** là bản phối hợp gọn nhẹ bằng Rust thuần cho Windows 11 (`~25–33 MB` Private RAM, 1 tệp chạy duy nhất không cần cài thêm thư viện ngoài), mang lại thanh nổi **Dynamic Island** ở mép trên và **Dock kính 2 đảo** thay thế taskbar Windows.
+**Vellun** là bản phối hợp gọn nhẹ bằng Rust thuần cho Windows 11 (`~30–35 MB` Private RAM, 1 tệp chạy duy nhất không cần cài thêm thư viện ngoài), mang lại thanh nổi **Dynamic Island** kính mờ ở mép trên và **Dock kính 2 đảo** thay thế taskbar Windows.
 
-## Nguồn gốc & Kết hợp phần mềm
+## Nguồn gốc & Bản quyền
 
-DynamicSmooth được xây dựng dựa trên sự kết hợp giữa hai dự án mã nguồn mở Rust trên Windows 11:
+Vellun được xây dựng dựa trên sự kết hợp giữa hai dự án mã nguồn mở Rust trên Windows 11:
 
 * **[PixelPerch](https://github.com/Rover1218/PixelPerch)** *(tác giả Rover1218 — giấy phép MIT)*:
   - Nền tảng kiến trúc gốc Rust + Win32 + `Windows.UI.Composition` + `Direct2D`.
@@ -44,10 +44,10 @@ DynamicSmooth được xây dựng dựa trên sự kết hợp giữa hai dự 
 
 ## Cài đặt & Gỡ cài đặt
 
-1. Tải `DynamicSmooth-Setup.exe` (hoặc giải nén `DynamicSmooth-v1.2.6-Setup.zip`) ở trang [Releases](https://github.com/viettrieukhanh/DynamicSmooth/releases/latest).
+1. Tải `Vellun-Setup.exe` (hoặc giải nén `Vellun-vX.Y.Z-Setup.zip`) ở trang [Releases](https://github.com/viettrieukhanh/Vellun/releases/latest).
 2. Mở tệp cài đặt. Nếu Windows SmartScreen hiện cảnh báo tệp chưa ký số, chọn **More info (Thông tin thêm) → Run anyway (Vẫn chạy)**.
-3. Chọn thư mục cài đặt (mặc định `%LOCALAPPDATA%\Programs\PixelPerch`) và bấm **Install**.
-4. **Gỡ cài đặt:** Vào *Windows Settings → Apps → Installed apps → PixelPerch → Uninstall* (tự động khôi phục lại thanh taskbar Windows gốc).
+3. Chọn thư mục cài đặt (mặc định `%LOCALAPPDATA%\Programs\PixelPerch` để tương thích dữ liệu/cập nhật mượt) và bấm **Cài đặt**.
+4. **Gỡ cài đặt:** Vào *Windows Settings → Apps → Installed apps → Vellun → Uninstall* (tự động khôi phục lại thanh taskbar Windows gốc).
 
 ## Phím tắt mặc định
 
@@ -66,6 +66,8 @@ cargo test --quiet
 cargo build --release
 ```
 
-## Giấy phép
+## Giấy phép & Ghi công
 
-Mã nguồn phát hành theo giấy phép **MIT** (xem [LICENSE](LICENSE)), kế thừa từ [PixelPerch](https://github.com/Rover1218/PixelPerch) (MIT) và áp dụng thiết kế/ý tưởng từ các thành phần MIT/Apache-2.0 của [Smooth](https://github.com/fursonek/smooth).
+Mã nguồn phát hành theo giấy phép **MIT** (xem [LICENSE](LICENSE)).  
+**Copyright (c) 2026 Rover1218 (PixelPerch)** · **Copyright (c) 2026 viettrieukhanh (Vellun)**.  
+Kế thừa nền tảng từ [PixelPerch](https://github.com/Rover1218/PixelPerch) (MIT) và áp dụng thiết kế/ý tưởng từ các thành phần MIT/Apache-2.0 của [Smooth](https://github.com/fursonek/smooth).

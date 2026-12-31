@@ -506,6 +506,8 @@ impl Panel for ClipPanel {
             self.draw_card(p, RectF { x, w: CARD_W, ..strip }, it, now, i == self.selected, hits);
         }
         p.pop_clip();
+        let content_w = shown.len() as f32 * (CARD_W + CARD_GAP) - CARD_GAP;
+        p.h_scrollbar(strip, self.scroll, content_w);
         // Cards cut off at the edges must not take clicks outside the strip.
         hits.retain(|h| !matches!(h.action, Action::Clip(_)) || h.rect.y < strip.y || overlaps(h.rect, strip));
     }

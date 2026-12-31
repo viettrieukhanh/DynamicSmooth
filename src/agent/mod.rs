@@ -2,11 +2,14 @@
 //!
 //! - Lifecycle hooks (`SessionStart`, `PreInvocation`, `PostInvocation`,
 //!   `PostToolUse`, `Stop`) invoke `pixelperch.exe --agent-hook` with JSON on
-//!   stdin. `PreToolUse` is intentionally excluded (and always answered with
-//!   `{"decision":"allow"}` if triggered) so PixelPerch never blocks tool calls.
+//!   stdin. `PreToolUse` (mutating tools only) bridges to the running island
+//!   via Named Pipe so the user can approve or deny directly; if Vellun
+//!   is closed, hidden, busy, or times out, it replies `{"decision":"allow"}`
+//!   so Antigravity falls back to its own confirmation dialog.
 //! - Account quota (`Gemini Models` & `Claude and GPT models`, 5h & weekly) is
 //!   refreshed in the background via `agy usage --json`.
 
+pub mod approval;
 pub mod panel;
 
 use std::fs::File;
@@ -40,6 +43,22 @@ pub const STALE_WORKING_MS: i64 = 5 * 60 * 1000;
 pub const QUOTA_STALE_MS: i64 = 45 * 1000;
 
 static QUOTA_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Returns the remaining 5-hour quota % of a group (falling back to its highest bucket).
+pub fn group_five_hour_pct(g: &QuotaGroup) -> u8 {
+    g.buckets
+        .iter()
+        .find(|b| b.window == "5h" || b.id.contains("5h"))
+        .map(|b| b.pct)
+        .unwrap_or_else(|| g.buckets.iter().map(|b| b.pct).max().unwrap_or(0))
+}
+
+/// Sort key placing groups with the highest remaining 5h quota first.
+pub fn quota_sort_key(g: &QuotaGroup) -> (u8, u8) {
+    let five_h = group_five_hour_pct(g);
+    let fallback = g.buckets.iter().map(|b| b.pct).max().unwrap_or(0);
+    (five_h, fallback)
+}
 
 struct InFlightGuard;
 impl Drop for InFlightGuard {
@@ -170,6 +189,15 @@ pub struct AgentStore {
 #[serde(rename_all = "camelCase", default)]
 pub struct HookToolCall {
     pub name: String,
+    pub arguments: Option<serde_json::Value>,
+    pub args: Option<serde_json::Value>,
+    pub input: Option<serde_json::Value>,
+}
+
+impl HookToolCall {
+    pub fn payload_args(&self) -> Option<&serde_json::Value> {
+        self.arguments.as_ref().or(self.args.as_ref()).or(self.input.as_ref())
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -672,9 +700,12 @@ pub fn apply_hook(store: &mut AgentStore, payload: &HookPayload, now_ms: i64, da
 pub fn run_hook() -> i32 {
     let mut input = String::new();
     let _ = std::io::stdin().take(MAX_STDIN_BYTES).read_to_string(&mut input);
-    let mut is_pre_tool = false;
+    let mut pre_tool: Option<(HookToolCall, Vec<String>)> = None;
     if let Ok(payload) = serde_json::from_str::<HookPayload>(&input) {
-        is_pre_tool = payload.hook_event_name == "PreToolUse";
+        if payload.hook_event_name == "PreToolUse" {
+            let tc = payload.tool_call.clone().unwrap_or_default();
+            pre_tool = Some((tc, payload.workspace_paths.clone()));
+        }
         let _g = lock_store();
         let path = store_path();
         let mut store: AgentStore = kept::load(&path);
@@ -687,8 +718,19 @@ pub fn run_hook() -> i32 {
             }
         }
     }
-    let reply: &[u8] = if is_pre_tool { b"{\"decision\":\"allow\"}\n" } else { b"{}\n" };
-    let _ = std::io::stdout().write_all(reply);
+    let reply = if let Some((tc, ws)) = pre_tool {
+        if approval::should_prompt_tool(&tc.name)
+            && !approval::is_already_granted(&tc.name, tc.payload_args(), &ws)
+        {
+            let wire = approval::summarize_tool_call(&tc.name, tc.payload_args());
+            approval::request_approval(&wire).to_hook_json()
+        } else {
+            approval::ApprovalDecision::Fallback.to_hook_json()
+        }
+    } else {
+        "{}\n"
+    };
+    let _ = std::io::stdout().write_all(reply.as_bytes());
     let _ = std::io::stdout().flush();
     0
 }
@@ -744,13 +786,16 @@ pub fn update_hooks_json(raw: &str, exe: Option<&str>, enable: bool) -> Result<S
         let exe = exe.ok_or_else(|| "Thiếu đường dẫn pixelperch.exe".to_string())?;
         let cmd = format!("\"{exe}\" --agent-hook");
         let handler = serde_json::json!([{ "type": "command", "command": cmd, "timeout": 5 }]);
+        let approve_handler = serde_json::json!([{ "type": "command", "command": cmd, "timeout": approval::HOOK_TIMEOUT_SECS }]);
         let grouped = serde_json::json!([{ "matcher": "*", "hooks": handler }]);
+        let pre_grouped = serde_json::json!([{ "matcher": approval::PRETOOL_MATCHER, "hooks": approve_handler }]);
         root.insert(
             HOOK_KEY.to_string(),
             serde_json::json!({
                 "SessionStart": handler,
                 "PreInvocation": handler,
                 "PostInvocation": handler,
+                "PreToolUse": pre_grouped,
                 "PostToolUse": grouped,
                 "Stop": handler,
             }),
@@ -784,7 +829,7 @@ mod tests {
 
         apply_hook(
             &mut store,
-            &HookPayload { hook_event_name: "PostToolUse".into(), tool_call: Some(HookToolCall { name: "run_command".into() }), ..base.clone() },
+            &HookPayload { hook_event_name: "PostToolUse".into(), tool_call: Some(HookToolCall { name: "run_command".into(), ..Default::default() }), ..base.clone() },
             200,
             "2026-12-14",
             reader,
@@ -843,7 +888,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&added).unwrap();
         assert!(v.get("other-hook").is_some());
         let entry = v.get(HOOK_KEY).unwrap();
-        assert!(entry.get("PreToolUse").is_none());
+        assert!(entry.get("PreToolUse").is_some());
         assert!(entry.get("PostToolUse").is_some());
         let removed = update_hooks_json(&added, None, false).unwrap();
         let v2: serde_json::Value = serde_json::from_str(&removed).unwrap();
@@ -918,5 +963,26 @@ mod tests {
         let acc = r#"{ "accounts": [{ "name": "Claude", "windows": [{ "label": "5h", "used": 75 }] }] }"#;
         let g2 = parse_custom_quota_json(acc).unwrap();
         assert_eq!(g2[0].buckets[0].pct, 25);
+    }
+
+    #[test]
+    fn sorts_quota_groups_by_five_hour_remaining() {
+        let g_gem = QuotaGroup {
+            name: "Gemini Models".into(),
+            buckets: vec![
+                QuotaBucket { id: "g-w".into(), window: "weekly".into(), pct: 61, reset_unix_secs: None, window_secs: None },
+                QuotaBucket { id: "g-5h".into(), window: "5h".into(), pct: 89, reset_unix_secs: None, window_secs: None },
+            ],
+        };
+        let g_claude = QuotaGroup {
+            name: "Claude and GPT models".into(),
+            buckets: vec![
+                QuotaBucket { id: "c-w".into(), window: "weekly".into(), pct: 50, reset_unix_secs: None, window_secs: None },
+                QuotaBucket { id: "c-5h".into(), window: "5h".into(), pct: 100, reset_unix_secs: None, window_secs: None },
+            ],
+        };
+        assert!(quota_sort_key(&g_claude) > quota_sort_key(&g_gem));
+        assert_eq!(group_five_hour_pct(&g_claude), 100);
+        assert_eq!(group_five_hour_pct(&g_gem), 89);
     }
 }

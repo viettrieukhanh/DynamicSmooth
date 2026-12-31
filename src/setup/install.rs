@@ -24,6 +24,7 @@ const NEW: &str = "pixelperch.new";
 /// What an update took the place of.
 const OLD: &str = "pixelperch.old";
 const NAME: &str = "PixelPerch";
+const DISPLAY_NAME: &str = "Vellun";
 /// How Windows' list of apps knows it.
 const APPS_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PixelPerch");
 /// The app has this long to end by itself.
@@ -61,7 +62,7 @@ pub fn folder_in(picked: &Path) -> PathBuf {
 /// Ends the running app, wherever it was started from.
 fn quit_running() -> Result<(), String> {
     let Ok(app) = (unsafe { FindWindowW(CLASS_NAME, None) }) else { return Ok(()) };
-    end(app).map_err(|e| format!("PixelPerch vẫn đang chạy và không thể đóng: {e}"))
+    end(app).map_err(|e| format!("Vellun vẫn đang chạy và không thể đóng: {e}"))
 }
 
 fn end(app: HWND) -> windows::core::Result<()> {
@@ -246,13 +247,13 @@ fn write_number(name: &str, n: u32) -> windows::core::Result<()> {
 /// Into Windows' list of installed apps.
 fn list(dir: &Path, size: usize) -> windows::core::Result<()> {
     let exe = dir.join(EXE);
-    write("DisplayName", NAME)?;
+    write("DisplayName", DISPLAY_NAME)?;
     write("DisplayVersion", env!("CARGO_PKG_VERSION"))?;
     write("Publisher", env!("CARGO_PKG_AUTHORS"))?;
     write("DisplayIcon", &exe.to_string_lossy())?;
     write("InstallLocation", &dir.to_string_lossy())?;
     write("UninstallString", &format!("\"{}\" {}", exe.display(), super::UNINSTALL))?;
-    write("URLInfoAbout", "https://github.com/viettrieukhanh/DynamicSmooth")?;
+    write("URLInfoAbout", "https://github.com/viettrieukhanh/Vellun")?;
     write_number("EstimatedSize", (size / 1024) as u32)?;
     write_number("NoModify", 1)?;
     write_number("NoRepair", 1)
@@ -294,13 +295,13 @@ pub fn start_setup(exe: &Path, what: &str, dir: &Path) -> Result<(), String> {
 /// Takes everything back; settings and history only if `data`.
 pub fn uninstall(dir: &Path, data: bool) -> Result<(), String> {
     if !dir.join(EXE).is_file() {
-        return Err("Không còn thấy PixelPerch trong thư mục đó".into());
+        return Err("Không còn thấy Vellun trong thư mục đó".into());
     }
     quit_running()?;
     // All or nothing: its watchdog, or a scanner, can still hold it.
     if let Err(e) = patiently(|| free(&dir.join(EXE))) {
         let _ = start(dir);
-        return Err(format!("PixelPerch vẫn đang được sử dụng: {e}"));
+        return Err(format!("Vellun vẫn đang được sử dụng: {e}"));
     }
     identity::unregister();
     if let Err(e) = crate::autostart::remove() {

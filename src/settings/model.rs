@@ -66,7 +66,7 @@ pub fn pages() -> Vec<Page> {
             title: "Chung",
             glyph: '\u{E713}',
             rows: vec![
-                row("Khởi động cùng Windows", "Tự mở PixelPerch khi bạn đăng nhập", toggle("general", "start_with_windows", |c| c.general.start_with_windows)),
+                row("Khởi động cùng Windows", "Tự mở Vellun khi bạn đăng nhập", toggle("general", "start_with_windows", |c| c.general.start_with_windows)),
                 row(
                     "Màn hình hiển thị",
                     "Chọn màn hình hiện thanh nổi",
@@ -174,7 +174,7 @@ pub fn pages() -> Vec<Page> {
             glyph: '\u{E75B}',
             rows: vec![
                 row(
-                    "Dùng Dock của PixelPerch",
+                    "Dùng Dock của Vellun",
                     "Ẩn thanh tác vụ Windows khi bật. Chuột phải vào Dock để hiện lại.",
                     toggle("taskbar", "enabled", |c| c.taskbar.enabled),
                 ),

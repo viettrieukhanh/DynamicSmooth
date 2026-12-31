@@ -32,7 +32,7 @@ use super::drop;
 use super::layout::{BUTTON_W, Contents, DockParts, layout_dock_split};
 #[cfg(test)]
 use super::layout::layout_dock;
-use super::lens::{GROWTH, Lens};
+use super::lens::Lens;
 use crate::config::{BarShape, Rgba, TaskbarCfg, Theme};
 use crate::controls::network::NetworkStatus;
 use crate::controls::panel::{battery_color, battery_glyph};
@@ -48,10 +48,10 @@ use crate::ui::painter::{Align, Painter, TextCache, TextStyle, draw_on};
 pub const CLASS: PCWSTR = w!("PixelPerchBar");
 
 /// The dock's corner radius (DIP).
-const DOCK_RADIUS: f32 = 14.0;
-const DOCK_RADIUS_ISLAND: f32 = 16.0;
+const DOCK_RADIUS: f32 = 17.0;
+const DOCK_RADIUS_ISLAND: f32 = 20.0;
 /// A notch dock's curved shoulders where it meets the screen edge (DIP).
-const SHOULDER: f32 = 10.0;
+const SHOULDER: f32 = 12.0;
 
 /// How much of a tucked dock's window stays on the screen's edge (px).
 const STRIP_PX: i32 = 2;
@@ -66,15 +66,13 @@ const SEARCH_ICON: f32 = 19.0;
 /// The Windows logo on the Start button (DIP).
 const LOGO: f32 = 16.0;
 const LOGO_GAP: f32 = 1.5;
-/// The square behind an icon (DIP): its size, the least room left on each
-/// side across the dock, and the least gap to the next one.
-const HIGHLIGHT: f32 = 28.0;
+/// The rounded pill behind an icon (DIP): base size, minimum margin from the
+/// dock edge across, and minimum gap to neighbours.
+const HIGHLIGHT: f32 = 26.0;
 const HIGHLIGHT_EDGE: f32 = 4.0;
-const HIGHLIGHT_APART: f32 = 4.0;
-const HIGHLIGHT_RADIUS: f32 = 10.0;
+const HIGHLIGHT_APART: f32 = 5.0;
 /// The battery's and clock's highlight: this far inside their cell (DIP).
 const WIDE_INSET: f32 = 3.0;
-const HOVER_ALPHA: u8 = 0x1A;
 /// The glass's lit rim, on the side facing the middle of the screen.
 const RIM: Rgba = Rgba(0xFF, 0xFF, 0xFF, 0x1A);
 const AMBER_FLASH: Rgba = Rgba(0xFF, 0xA5, 0x26, 0x58);
@@ -97,8 +95,7 @@ const CHEVRON: f32 = 12.0;
 const PILL_THICK: f32 = 3.0;
 const PILL_RUNNING: f32 = 6.0;
 const PILL_ACTIVE: f32 = 16.0;
-/// Behind the app in front, and behind one asking for attention.
-const ACTIVE_ALPHA: u8 = 0x1E;
+/// Behind an app asking for attention.
 const FLASH_ALPHA: u8 = 0x60;
 /// An unread badge (DIP): its height, its text, and how far it hangs over
 /// the icon's corner.
@@ -185,6 +182,8 @@ pub struct TaskCell {
     pub active: bool,
     /// One of its windows asks for attention.
     pub flashing: bool,
+    /// True when the app's audio session is muted or at 0%.
+    pub muted: bool,
     /// Vertical/inward launch hop offset (DIP).
     pub hop: f32,
 }
@@ -729,23 +728,10 @@ impl Bar {
         }
     }
 
-    /// Glides the glass highlight to the part under the pointer (or fades it).
-    pub fn show_hover(&mut self, part: Option<BarHit>, theme: &Theme) {
-        let s = self.monitor.scale;
-        let vertical = self.side.is_vertical();
-        let cell = part.and_then(|hv| self.hits.iter().find(|(_, h)| *h == hv)).map(|(r, hit)| {
-            let cell = *r;
-            let app = matches!(hit, BarHit::Start | BarHit::Search | BarHit::Task(_));
-            let grows = app && self.lens.on;
-            let r = match hit {
-                BarHit::Battery if !vertical => wide_highlight(cell, self.side, HIGHLIGHT),
-                BarHit::Battery | BarHit::Clock | BarHit::Desktop => wide_highlight(cell, self.side, self.thick - 2.0 * WIDE_INSET),
-                _ => highlight_rect(cell, self.side, if grows { 1.0 + GROWTH } else { 1.0 } * if app { self.icons } else { 1.0 }),
-            };
-            RectF { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s }
-        });
-        let c = Rgba(theme.text.0, theme.text.1, theme.text.2, HOVER_ALPHA);
-        if let Err(e) = self.visual.set_highlight(cell, HIGHLIGHT_RADIUS * s, c) {
+    /// Clears any dock highlight box (icons rely on lens zoom, press squash, and running pills).
+    pub fn show_hover(&mut self, _part: Option<BarHit>, theme: &Theme) {
+        let c = Rgba(theme.text.0, theme.text.1, theme.text.2, 0);
+        if let Err(e) = self.visual.set_highlight(None, 0.0, c) {
             log::debug(&format!("taskbar hover failed: {e}"));
         }
     }
@@ -755,8 +741,9 @@ impl Bar {
         let Some((r, _)) = self.hits.iter().find(|(_, h)| *h == hit) else { return };
         let s = self.monitor.scale;
         let rect_px = RectF { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s };
+        let rad = (r.w.min(r.h) * 0.44) * s;
         let col = Rgba(theme.text.0, theme.text.1, theme.text.2, 0x2E);
-        let _ = self.visual.bloom(rect_px, HIGHLIGHT_RADIUS * s, (x_px as f32, y_px as f32), col);
+        let _ = self.visual.bloom(rect_px, rad, (x_px as f32, y_px as f32), col);
     }
 
     /// Subtle lift toward screen centre when hovered in floating island mode.
@@ -987,13 +974,11 @@ fn desktop_mark(cell: RectF, side: Side) -> RectF {
 fn task(p: &mut Painter, cell: RectF, t: &TaskCell, accent: Rgba, look: &Look, pressed: bool) {
     let (theme, side) = (look.theme, look.side);
     let zoom = look.zoom(cell);
-    let hl = highlight_rect(cell, side, zoom);
     if t.flashing {
-        p.round_rect(hl, HIGHLIGHT_RADIUS * zoom, AMBER_FLASH);
-        p.stroke_round_rect(hl.inset(0.5), (HIGHLIGHT_RADIUS * zoom - 0.5).max(0.0), 0.9, Rgba(AMBER_PILL.0, AMBER_PILL.1, AMBER_PILL.2, 0x99));
-    } else if t.active {
-        p.round_rect(hl, HIGHLIGHT_RADIUS * zoom, Rgba(theme.text.0, theme.text.1, theme.text.2, ACTIVE_ALPHA));
-        p.stroke_round_rect(hl.inset(0.5), (HIGHLIGHT_RADIUS * zoom - 0.5).max(0.0), 0.8, Rgba(0xFF, 0xFF, 0xFF, 0x24));
+        let hl = highlight_rect(cell, side, zoom);
+        let hl_r = hl.w * 0.44;
+        p.round_rect(hl, hl_r, AMBER_FLASH);
+        p.stroke_round_rect(hl.inset(0.5), (hl_r - 0.5).max(0.0), 0.85, Rgba(AMBER_PILL.0, AMBER_PILL.1, AMBER_PILL.2, 0x80));
     }
     let icon_scale = zoom * if pressed { PRESS_SQUASH } else { 1.0 };
     let mut icon = centred(cell, ICON * icon_scale);
@@ -1014,6 +999,12 @@ fn task(p: &mut Painter, cell: RectF, t: &TaskCell, accent: Rgba, look: &Look, p
         p.round_rect(r, BADGE_H / 2.0, BADGE_COLOR);
         p.text(n, r, &st);
     }
+    if t.muted {
+        let mx = icon.x + icon.w - 1.5;
+        let my = icon.y + icon.h - 1.5;
+        p.circle(mx, my, 4.4, Rgba(theme.tint.0, theme.tint.1, theme.tint.2, 0xFF));
+        p.circle(mx, my, 3.1, Rgba(0xFF, 0x45, 0x3A, 0xFF));
+    }
     if t.running {
         let c = if t.flashing { AMBER_PILL } else if t.active { accent } else { theme.subtext };
         let pill = pill_rect(cell, side, t.active, zoom);
@@ -1027,12 +1018,14 @@ fn badge_rect(icon: RectF, w: f32) -> RectF {
     RectF { x: icon.x + icon.w + BADGE_OVER - w, y: icon.y - BADGE_OVER, w, h: BADGE_H }
 }
 
-/// The square behind an icon (hovered, or its app in front): centred on it,
-/// with room for the running pill beside it. It grows with its icon.
+/// The pill behind an icon (hovered, or its app in front): centred on it,
+/// keeping generous breathing room from the dock's outer rim.
 fn highlight_rect(cell: RectF, side: Side, zoom: f32) -> RectF {
     let (across, along) = if side.is_vertical() { (cell.w, cell.h) } else { (cell.h, cell.w) };
-    let size = HIGHLIGHT.min(along - HIGHLIGHT_APART) * zoom;
-    centred(cell, size.min(across - 2.0 * HIGHLIGHT_EDGE))
+    let edge = if across >= 52.0 { 6.0 } else { HIGHLIGHT_EDGE };
+    let base = HIGHLIGHT.min(along - HIGHLIGHT_APART);
+    let size = (base * zoom).min(across - 2.0 * edge).max(ICON + 2.0);
+    centred(cell, size)
 }
 
 /// The highlight of a part that is longer than its neighbours: nearly the
@@ -1143,9 +1136,7 @@ fn ai_ring_cell(p: &mut Painter, cell: RectF, theme: &Theme, accent: Rgba, rings
     let track = Rgba(theme.text.0, theme.text.1, theme.text.2, 0x24);
     if rings.is_empty() {
         p.ring_arc(cx, cy, r_out, 2.5, 0.72, Rgba(accent.0, accent.1, accent.2, 0x90), track);
-        let font_sz = (side * 0.19).clamp(8.5, 11.5);
-        let st = TextStyle { size: font_sz, weight: 600, color: theme.subtext, align: Align::Center, ..TextStyle::default() };
-        p.text("--", RectF { x: cx - r_in, y: cy - font_sz * 0.72, w: r_in * 2.0, h: font_sz * 1.44 }, &st);
+        p.ai_sparkle(cx, cy, (r_in * 0.56).clamp(5.0, 8.0), Rgba(accent.0, accent.1, accent.2, 0xE6));
         return;
     }
     let (pct0, col0) = rings[0];
@@ -1159,6 +1150,7 @@ fn ai_ring_cell(p: &mut Painter, cell: RectF, theme: &Theme, accent: Rgba, rings
     let text_col = if min_pct <= 25 { min_col } else { theme.text };
     let st = TextStyle { size: font_sz, weight: 700, color: text_col, align: Align::Center, ..TextStyle::default() };
     p.text(&label, RectF { x: cx - r_in, y: cy - font_sz * 0.72, w: r_in * 2.0, h: font_sz * 1.44 }, &st);
+    p.ai_sparkle(cx + r_out * 0.72, cy - r_out * 0.72, 4.2, col0);
 }
 
 #[cfg(test)]
@@ -1236,6 +1228,7 @@ mod tests {
 
     #[test]
     fn a_grown_icon_stays_inside_its_highlight_and_both_inside_the_dock() {
+        use super::super::lens::GROWTH;
         for thick in [32.0, 36.0, 48.0, 72.0] {
             let cell = RectF { x: 0.0, y: 100.0, w: thick + Lens::full(0.0).swell(), h: 36.0 };
             let hl = highlight_rect(cell, Side::Left, 1.0 + GROWTH);
@@ -1262,7 +1255,7 @@ mod tests {
             }
         }
         // Narrow tray cells keep a gap between neighbours.
-        assert_eq!(highlight_rect(RectF { x: 0.0, y: 0.0, w: 40.0, h: 30.0 }, Side::Left, 1.0).w, 26.0);
+        assert_eq!(highlight_rect(RectF { x: 0.0, y: 0.0, w: 40.0, h: 30.0 }, Side::Left, 1.0).w, 25.0);
     }
 
     #[test]
@@ -1308,11 +1301,11 @@ mod tests {
     #[test]
     fn the_running_pill_faces_the_screen_edge_and_grows_when_active() {
         let v = RectF { x: 0.0, y: 100.0, w: 40.0, h: 36.0 };
-        assert_eq!(pill_rect(v, Side::Left, true, 1.0), RectF { x: 1.5, y: 110.0, w: 3.0, h: 16.0 });
-        assert_eq!(pill_rect(v, Side::Right, false, 1.0), RectF { x: 35.5, y: 115.0, w: 3.0, h: 6.0 });
+        assert_eq!(pill_rect(v, Side::Left, true, 1.0), RectF { x: 2.0, y: 110.0, w: 3.0, h: 16.0 });
+        assert_eq!(pill_rect(v, Side::Right, false, 1.0), RectF { x: 35.0, y: 115.0, w: 3.0, h: 6.0 });
         let h = RectF { x: 100.0, y: 0.0, w: 36.0, h: 40.0 };
-        assert_eq!(pill_rect(h, Side::Bottom, false, 1.0), RectF { x: 115.0, y: 35.5, w: 6.0, h: 3.0 });
-        assert_eq!(pill_rect(h, Side::Top, true, 1.0), RectF { x: 110.0, y: 1.5, w: 16.0, h: 3.0 });
+        assert_eq!(pill_rect(h, Side::Bottom, false, 1.0), RectF { x: 115.0, y: 35.0, w: 6.0, h: 3.0 });
+        assert_eq!(pill_rect(h, Side::Top, true, 1.0), RectF { x: 110.0, y: 2.0, w: 16.0, h: 3.0 });
     }
 
     #[test]
@@ -1352,6 +1345,7 @@ mod tests {
             running,
             active,
             flashing: false,
+            muted: false,
             hop: 0.0,
         };
         let contents = Contents { search: true, tasks: 8, tray: 0, chevron: true, mic: true, network: true, battery: true, clock: true, desktop: true, ai_ring: false };

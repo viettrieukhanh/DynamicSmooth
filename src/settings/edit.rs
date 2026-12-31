@@ -50,6 +50,47 @@ pub fn set_value(text: &str, table: &str, key: &str, value: &str) -> String {
     out
 }
 
+/// Removes `key` from `[table]` when present, preserving comments and other keys.
+pub fn remove_key(text: &str, table: &str, key: &str) -> String {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let is_header = |l: &str| l.trim_start().starts_with('[') && !l.contains('=');
+    let start = if table.is_empty() {
+        Some(0)
+    } else {
+        let h = format!("[{table}]");
+        lines.iter().position(|l| l.trim() == h).map(|i| i + 1)
+    };
+    let Some(start) = start else { return text.to_string() };
+    let end = lines[start..].iter().position(|l| is_header(l)).map_or(lines.len(), |i| start + i);
+    let Some(i) = (start..end).find(|&i| key_of(&lines[i]) == Some(key)) else {
+        return text.to_string();
+    };
+    let last = value_end(&lines, i);
+    lines.drain(i..=last);
+    let mut out = lines.join(nl);
+    if !out.is_empty() {
+        out.push_str(nl);
+    }
+    out
+}
+
+/// Removes machine-specific `taskbar.pinned` from `imported`, preserving any
+/// existing `taskbar.pinned` already configured on this PC in `current`.
+/// Returns `(merged_toml, skipped_imported_pins)`.
+pub fn merge_settings_only(imported: &str, current: &str) -> (String, bool) {
+    let had_imported_pins = crate::config::parse(imported).ok().and_then(|c| c.taskbar.pinned).is_some();
+    let mut out = remove_key(imported, "taskbar", "pinned");
+    if let Ok(cur_cfg) = crate::config::parse(current)
+        && let Some(existing_pins) = cur_cfg.taskbar.pinned
+        && !existing_pins.is_empty()
+    {
+        out = set_value(&out, "taskbar", "pinned", &toml_array(&existing_pins));
+    }
+    (out, had_imported_pins)
+}
+
 /// The key a `key = value` line sets, if it is one.
 fn key_of(line: &str) -> Option<&str> {
     let t = line.trim_start();
@@ -103,20 +144,22 @@ pub fn save_keys(table: &str, keys: &[(&str, &str)]) -> Result<crate::config::Co
     Ok(cfg)
 }
 
-/// Validates and writes config from `src` to `dest`.
+/// Validates and writes portable settings from `src` to `dest` (skipping
+/// machine-specific `taskbar.pinned` paths).
 pub fn export_to(src: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
     let text = match std::fs::read_to_string(src) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "# DynamicSmooth config\n".to_string(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "# Vellun config\n".to_string(),
         Err(e) => return Err(format!("không đọc được cấu hình: {e}")),
     };
     crate::config::parse(&text).map_err(|e| format!("cấu hình hiện tại không hợp lệ: {e}"))?;
+    let clean = remove_key(&text, "taskbar", "pinned");
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent).map_err(|e| format!("không tạo được thư mục đích: {e}"))?;
     }
-    std::fs::write(dest, &text).map_err(|e| format!("ghi tệp thất bại: {e}"))
+    std::fs::write(dest, &clean).map_err(|e| format!("ghi tệp thất bại: {e}"))
 }
 
 /// Validates `src` TOML first, then atomically replaces `dest`.
@@ -141,8 +184,32 @@ pub fn export_config(dest: &std::path::Path) -> Result<(), String> {
     export_to(&crate::config::config_path(), dest)
 }
 
-pub fn import_config(src: &std::path::Path) -> Result<crate::config::Config, String> {
-    import_from(src, &crate::config::config_path())
+/// Imports settings from `src` while ignoring its `taskbar.pinned` entries and
+/// keeping any pinned dock apps already saved on this PC.
+pub fn import_config_report(src: &std::path::Path) -> Result<(crate::config::Config, String), String> {
+    let meta = std::fs::metadata(src).map_err(|e| format!("không mở được tệp: {e}"))?;
+    if meta.len() > 1_048_576 {
+        return Err("tệp cấu hình quá lớn (> 1 MB)".into());
+    }
+    let raw = std::fs::read_to_string(src).map_err(|e| format!("không đọc được tệp UTF-8: {e}"))?;
+    crate::config::parse(&raw).map_err(|e| e.to_string())?;
+    let dest = crate::config::config_path();
+    let current = std::fs::read_to_string(&dest).unwrap_or_default();
+    let (text, skipped_pins) = merge_settings_only(&raw, &current);
+    let cfg = crate::config::parse(&text).map_err(|e| e.to_string())?;
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("không tạo được thư mục cấu hình: {e}"))?;
+    }
+    let tmp = dest.with_extension("toml.tmp");
+    std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, &dest)).map_err(|e| format!("lưu cấu hình thất bại: {e}"))?;
+    let msg = if skipped_pins {
+        "Đã áp dụng cài đặt · Bỏ qua ghim Dock".into()
+    } else {
+        "Đã áp dụng cài đặt mới".into()
+    };
+    Ok((cfg, msg))
 }
 
 /// A TOML basic string.
@@ -236,6 +303,44 @@ mod tests {
         assert_eq!(cfg.theme, "ocean");
         assert_eq!(cfg.island.collapsed_w, 240.0);
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), std::fs::read_to_string(&src).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_settings_only_skips_imported_pins_and_preserves_local_pins() {
+        let imported = "theme = \"ocean\"\n[taskbar]\nenabled = true\npinned = [\"old_a.lnk\", \"old_b.lnk\"]\n";
+        let fresh = "";
+        let (merged_fresh, skipped) = merge_settings_only(imported, fresh);
+        assert!(skipped);
+        let cfg_fresh = crate::config::parse(&merged_fresh).unwrap();
+        assert_eq!(cfg_fresh.theme, "ocean");
+        assert!(cfg_fresh.taskbar.enabled);
+        assert_eq!(cfg_fresh.taskbar.pinned, None);
+
+        let local = "[taskbar]\npinned = [\"local_app.lnk\"]\n";
+        let (merged_local, skipped) = merge_settings_only(imported, local);
+        assert!(skipped);
+        let cfg_local = crate::config::parse(&merged_local).unwrap();
+        assert_eq!(cfg_local.theme, "ocean");
+        assert_eq!(cfg_local.taskbar.pinned, Some(vec!["local_app.lnk".into()]));
+
+        let no_pins = "theme = \"glass\"\n";
+        let (_, skipped) = merge_settings_only(no_pins, local);
+        assert!(!skipped);
+    }
+
+    #[test]
+    fn export_to_omits_taskbar_pinned() {
+        let dir = std::env::temp_dir().join("dynamicsmooth_export_no_pins");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("config.toml");
+        let out = dir.join("export.toml");
+        std::fs::write(&src, "theme = \"glass\"\n[taskbar]\nenabled = true\npinned = [\"C:\\\\Users\\\\old\\\\a.lnk\"]\n").unwrap();
+        export_to(&src, &out).unwrap();
+        let cfg = crate::config::parse(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert!(cfg.taskbar.enabled);
+        assert_eq!(cfg.taskbar.pinned, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

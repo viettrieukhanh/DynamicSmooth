@@ -143,6 +143,7 @@ fn draw_pills(p: &mut Painter, r: RectF, places: &[Place], brands: &mut Brands, 
             break;
         }
         p.round_rect(pill, PILL_H / 2.0, Rgba(theme.text.0, theme.text.1, theme.text.2, PILL_ALPHA));
+        p.stroke_round_rect_fresnel(pill.inset(0.5), PILL_H / 2.0 - 0.5, 1.0, 0.85);
         let icon = RectF { x: x + PILL_PAD, y: r.y + (PILL_H - PILL_ICON) / 2.0, w: PILL_ICON, h: PILL_ICON };
         match (&place.icon, logo(place.target)) {
             (Some(bmp), _) => p.scaled_image(bmp, icon),

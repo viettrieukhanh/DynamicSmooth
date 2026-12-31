@@ -88,20 +88,66 @@ impl RenderDevice {
         let corner = corner_px.round().max(4.0);
         let inset = reach + corner;
         let n = (inset * 2.0) as u32 + 2;
+        let nine = self.build_sdf_nine_grid(n, inset, true, |d| {
+            let a = shadow_alpha(d, reach, corner, drop_y, scale, dark);
+            [0, 0, 0, (a * 255.0).round() as u8]
+        }, reach, corner)?;
+        Ok((nine, reach, drop_y))
+    }
 
+    /// Analytic anti-aliased rounded-rectangle alpha mask (`NineGridBrush`) for
+    /// silky outer curves on `backdrop` and `tint` without `GeometricClip` stairstepping.
+    /// `inset = corner + pad` keeps the corner slice strictly inside `min(w, h) / 2`
+    /// so `NineGridBrush` never squashes circular arcs into ovals.
+    pub fn rounded_mask_brush(&self, corner_px: f32) -> Result<CompositionNineGridBrush> {
+        let pad = 1.0_f32;
+        let corner = corner_px.round().max(2.0);
+        let inset = corner + pad;
+        let n = (inset * 2.0) as u32 + 4;
+        self.build_sdf_nine_grid(n, inset, false, |d| {
+            let a = smoothstep(0.8, -0.8, d);
+            let ab = (a * 255.0).round() as u8;
+            [ab, ab, ab, ab]
+        }, pad, corner)
+    }
+
+    /// Analytic anti-aliased rounded-rectangle ring alpha mask (`NineGridBrush`)
+    /// for razor-smooth Liquid Glass Fresnel rims and arrival pulse outlines.
+    pub fn rounded_rim_mask(&self, corner_px: f32, stroke_px: f32) -> Result<CompositionNineGridBrush> {
+        let pad = 1.0_f32;
+        let corner = corner_px.round().max(2.0);
+        let half_w = (stroke_px * 0.5).max(0.55);
+        let ring_center = -(half_w + 0.35);
+        let inset = corner + pad;
+        let n = (inset * 2.0) as u32 + 4;
+        self.build_sdf_nine_grid(n, inset, true, |d| {
+            let dist = (d - ring_center).abs() - half_w;
+            let a = smoothstep(0.95, -0.95, dist);
+            let ab = (a * 255.0).round() as u8;
+            [ab, ab, ab, ab]
+        }, pad, corner)
+    }
+
+    fn build_sdf_nine_grid(
+        &self,
+        n: u32,
+        inset: f32,
+        hollow: bool,
+        pixel_fn: impl Fn(f32) -> [u8; 4],
+        pad: f32,
+        corner: f32,
+    ) -> Result<CompositionNineGridBrush> {
         let half = n as f32 / 2.0;
-        let edge = half - reach;
+        let edge = half - pad;
         let mut px = Vec::with_capacity((n * n * 4) as usize);
         for y in 0..n {
             for x in 0..n {
                 let (cx, cy) = ((x as f32 + 0.5 - half).abs(), (y as f32 + 0.5 - half).abs());
                 let (qx, qy) = (cx - edge + corner, cy - edge + corner);
                 let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner;
-                let a = shadow_alpha(d, reach, corner, drop_y, scale, dark);
-                px.extend_from_slice(&[0, 0, 0, (a * 255.0).round() as u8]);
+                px.extend_from_slice(&pixel_fn(d));
             }
         }
-
         let surface = self.create_surface(n as f32, n as f32)?;
         unsafe {
             let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
@@ -126,10 +172,10 @@ impl RenderDevice {
         brush.SetStretch(CompositionStretch::Fill)?;
         let nine = self.compositor.CreateNineGridBrush()?;
         nine.SetInsets(inset)?;
-        nine.SetIsCenterHollow(true)?;
+        nine.SetIsCenterHollow(hollow)?;
         let base: CompositionBrush = brush.cast()?;
         nine.SetSource(&base)?;
-        Ok((nine, reach, drop_y))
+        Ok(nine)
     }
 
     /// A premultiplied BGRA surface for D2D drawing, in physical pixels.
@@ -148,6 +194,12 @@ impl RenderDevice {
             unsafe { dxgi.Trim() };
         }
     }
+}
+
+/// Cubic Hermite smoothstep mapping `edge0..edge1` to `0..1`.
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// Computes smooth drop-shadow alpha at signed distance `d` from the island edge.
@@ -195,5 +247,12 @@ mod tests {
         let reach = 26.0;
         assert_eq!(shadow_alpha(-12.0, reach, 12.0, 4.0, 1.0, true), 0.0);
         assert_eq!(shadow_alpha(-30.0, reach, 30.0, 4.0, 1.0, true), 0.0);
+    }
+
+    #[test]
+    fn smoothstep_is_monotonic_and_clamped() {
+        assert_eq!(super::smoothstep(0.6, -0.6, 1.0), 0.0);
+        assert_eq!(super::smoothstep(0.6, -0.6, -1.0), 1.0);
+        assert!((super::smoothstep(0.6, -0.6, 0.0) - 0.5).abs() < 1e-4);
     }
 }

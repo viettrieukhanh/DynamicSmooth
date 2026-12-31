@@ -83,16 +83,29 @@ const TIMER_SETTLE: usize = 11;
 const SETTLE_MS: u32 = 400;
 /// Asks again for keys another program had.
 const TIMER_KEYS: usize = 10;
+/// Auto-hides the secondary side bubble (volume % beside a notification, or vice versa).
+const TIMER_SIDE: usize = 12;
+const TIMER_SIDE_CLEAR: usize = 13;
+const SIDE_BUBBLE_MS: u64 = 1600;
+const SIDE_FADE_MS: u32 = 420;
+const SIDE_GAP_DIP: f32 = 6.0;
+
+#[derive(Clone, Debug)]
+enum SideBubble {
+    Volume { level: f32, muted: bool },
+    Status { glyph: char, label: String, active: bool },
+    Notif { aumid: String, app: String, title: String, avatar: Option<String>, glyph: char },
+}
 /// The idle island's text (DIP), and the gap between time and day.
 const IDLE_TEXT: f32 = 12.5;
 const IDLE_GAP: f32 = 8.0;
 /// Pointer travel (DIP) with the button down that turns a click into a drag.
 const DRAG_START_DIP: f32 = 6.0;
 /// Live activity on the closed island: art at the left, bars at the right (DIP).
-const LIVE_ART: f32 = 22.0;
+const LIVE_ART: f32 = 28.0;
 const LIVE_BARS_W: f32 = 19.5;
 const LIVE_BARS_H: f32 = 14.0;
-const LIVE_PAD: f32 = 7.0;
+const LIVE_PAD: f32 = 14.0;
 const WM_INPUT: u32 = 0x00FF;
 const WM_POWERBROADCAST: u32 = 0x0218;
 /// Cursor poll while the island is visible: hover dwell and monitor follow.
@@ -102,7 +115,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Content fades: out fast when closing, in once the shape has mostly grown.
 const FADE_OUT_MS: i64 = 90;
 const FADE_IN_MS: i64 = 160;
-const FADE_IN_DELAY_MS: i64 = 90;
+const FADE_IN_DELAY_MS: i64 = 40;
 
 pub struct App {
     pub cfg: ConfigHolder,
@@ -134,6 +147,10 @@ pub struct App {
     panels: Vec<Box<dyn Panel>>,
     active: usize,
     hits: Vec<HitRegion>,
+    /// Last hovered DIP point inside the expanded island (for hover highlights & tab labels).
+    hover_dip: Option<(f32, f32)>,
+    /// Cached index of the hit region under `hover_dip` to avoid redundant redraws.
+    hover_hit_idx: Option<usize>,
     /// The seek bar being dragged (DIP rect), while the button is down.
     /// A slider or seek bar being dragged: its rect and its action.
     dragging: Option<(RectF, Action)>,
@@ -150,11 +167,18 @@ pub struct App {
     popup_drag: Option<(f32, f32, String)>,
     /// Cached thumbnail/avatar bitmap for the currently showing popup.
     popup_thumb: Option<(String, windows::Win32::Graphics::Direct2D::ID2D1Bitmap1)>,
+    side_bubble: Option<(SideBubble, u64)>,
+    side_rect: Option<RectI>,
+    side_fading: bool,
+    side_thumb: Option<(String, windows::Win32::Graphics::Direct2D::ID2D1Bitmap1)>,
+    side_surface_px: (u32, u32),
     /// The first half of a character that comes in two.
     half_char: Option<u16>,
     /// Hidden native Win32 `EDIT` child window for Windows Telex & IME support.
     edit_proxy: Option<EditProxy>,
     popups: PopupQueue,
+    approvals: std::collections::HashMap<u64, std::sync::mpsc::SyncSender<crate::agent::approval::ApprovalDecision>>,
+    _approval_server: Option<crate::agent::approval::ApprovalServer>,
     audio: Option<AudioWatch>,
     bluetooth: Option<BluetoothWatch>,
     network: Option<NetworkWatch>,
@@ -247,7 +271,11 @@ fn draw_idle(p: &mut Painter, area: RectF, theme: &crate::config::Theme, indicat
     p.text(&day, RectF { x: x + tw + IDLE_GAP, y: area.y, w: dw, h: area.h }, &soft);
     for (idx, d) in indicators.iter().enumerate() {
         let ix = x + tw + IDLE_GAP + dw + 4.0 + 14.0 * idx as f32;
-        p.icon(d.glyph, RectF { x: ix, y: area.y, w: 14.0, h: area.h }, 10.0, d.color);
+        if d.glyph == '\u{E99A}' {
+            p.ai_sparkle(ix + 7.0, area.y + area.h / 2.0, 4.6, d.color);
+        } else {
+            p.icon(d.glyph, RectF { x: ix, y: area.y, w: 14.0, h: area.h }, 10.0, d.color);
+        }
     }
 }
 
@@ -303,6 +331,7 @@ impl App {
         let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
         let panels = arrange_panels(&panel_ids(&cfg), Vec::new(), &tx);
         config::watch::spawn(config::data_dir(), tx.clone());
+        let approval_server = Some(crate::agent::approval::ApprovalServer::start(tx.clone()));
         let mut app = App {
             cfg: ConfigHolder { current: cfg },
             config_text: read_config_text(),
@@ -328,6 +357,8 @@ impl App {
             panels,
             active: 0,
             hits: Vec::new(),
+            hover_dip: None,
+            hover_hit_idx: None,
             dragging: None,
             press: None,
             pressed_in: false,
@@ -335,9 +366,16 @@ impl App {
             popup_pressed: false,
             popup_drag: None,
             popup_thumb: None,
+            side_bubble: None,
+            side_rect: None,
+            side_fading: false,
+            side_thumb: None,
+            side_surface_px: (0, 0),
             half_char: None,
             edit_proxy: EditProxy::new(hwnd),
             popups: PopupQueue::default(),
+            approvals: std::collections::HashMap::new(),
+            _approval_server: approval_server,
             audio: None,
             bluetooth: None,
             network: None,
@@ -531,9 +569,66 @@ impl App {
         }
     }
 
-    fn click_popup(&mut self) {
+    fn resolve_approval(&mut self, id: u64, d: crate::agent::approval::ApprovalDecision) {
+        if let Some(tx) = self.approvals.remove(&id) {
+            let _ = tx.send(d);
+        }
+    }
+
+    fn resolve_all_approvals(&mut self, d: crate::agent::approval::ApprovalDecision) {
+        for (_, tx) in self.approvals.drain() {
+            let _ = tx.send(d);
+        }
+    }
+
+    fn popup_accent(&self, k: &PopupKind) -> crate::config::Rgba {
+        match k {
+            PopupKind::Error(_) => crate::config::Rgba(0xFF, 0x6B, 0x6B, 0xFF),
+            PopupKind::AgentApproval { .. } => crate::config::Rgba(0xFF, 0x9F, 0x0A, 0xFF),
+            PopupKind::Note { .. } => crate::config::Rgba(0x34, 0xC7, 0x59, 0xFF),
+            PopupKind::Bluetooth { connected: false, .. } => self.island_theme().subtext,
+            _ => self.island_theme().accent,
+        }
+    }
+
+    fn click_popup(&mut self, x: f32, y: f32) {
+        if let Some(PopupKind::AgentApproval { id, .. }) = self.popups.peek().cloned() {
+            let (cw, ch) = island_size_dip(&self.cfg.current.island, SizeClass::Approval);
+            let sh = crate::layout::shoulder_dip(&self.cfg.current.island, SizeClass::Approval);
+            let full = RectF { x: sh, y: 0.0, w: cw - 2.0 * sh, h: ch };
+            let (ide_r, deny_r, allow_r) = popup::approval_button_rects(full);
+            let mut open_ide = false;
+            let decision = if allow_r.contains(x, y) {
+                Some(crate::agent::approval::ApprovalDecision::AutoApprove)
+            } else if deny_r.contains(x, y) {
+                Some(crate::agent::approval::ApprovalDecision::Deny)
+            } else if ide_r.contains(x, y) {
+                open_ide = true;
+                Some(crate::agent::approval::ApprovalDecision::Fallback)
+            } else {
+                None
+            };
+            if let Some(d) = decision {
+                self.resolve_approval(id, d);
+                self.popups.advance(Self::now_ms());
+                self.dwell.block_until_leave();
+                if self.popups.peek().is_some() {
+                    self.show_current_popup();
+                } else {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd()), TIMER_POPUP);
+                    }
+                    self.dismiss_popup_to_rest();
+                }
+                if open_ide {
+                    crate::notifications::panel::open_target("", "Antigravity", "");
+                }
+            }
+            return;
+        }
         let click = self.popups.peek().and_then(PopupKind::click_action);
         self.popups.clear();
+        self.resolve_all_approvals(crate::agent::approval::ApprovalDecision::Fallback);
         unsafe {
             let _ = KillTimer(Some(self.hwnd()), TIMER_POPUP);
         }
@@ -605,7 +700,7 @@ impl App {
                 log::debug(&format!("screenshot not kept: {e}"));
                 self.note(tools::panel::GLYPH_TROUBLE, "Không chụp được", "Không thể lưu ảnh chụp");
             }
-            News::Shots(_) | News::Progress { .. } | News::Converted { .. } => {}
+            News::Shots(_) | News::Ocr(_) | News::Progress { .. } | News::Converted { .. } => {}
         }
     }
 
@@ -668,33 +763,365 @@ impl App {
         unsafe { GetTickCount64() }
     }
 
+    fn show_side_bubble(&mut self, b: SideBubble) {
+        if self.paused || self.presence == Presence::Hidden || self.size == SizeClass::Expanded {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd()), TIMER_SIDE_CLEAR);
+        }
+        self.side_fading = false;
+        let now = Self::now_ms();
+        self.side_bubble = Some((b, now + SIDE_BUBBLE_MS));
+        self.draw_side_bubble();
+        unsafe {
+            SetTimer(Some(self.hwnd()), TIMER_SIDE, SIDE_BUBBLE_MS as u32, None);
+        }
+    }
+
+    fn hide_side_bubble(&mut self, recenter: bool) {
+        let had = self.side_bubble.take().is_some() || self.side_rect.is_some();
+        self.side_thumb = None;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd()), TIMER_SIDE);
+        }
+        let _ = self.visual.set_side_bubble(None, true);
+        if recenter && self.size != SizeClass::Expanded && !self.paused && self.presence != Presence::Hidden {
+            let home = island_rect(self.monitor.rect, self.monitor.scale, &self.cfg.current.island, self.size);
+            if self.target_rect != home {
+                let (radius, hang, shoulder) = shape_of(&self.cfg.current.island, self.size, self.monitor.scale);
+                let tsize = Vector2 { x: home.width() as f32, y: home.height() as f32 };
+                let offset = Vector2 {
+                    x: (home.left - self.window_rect.left) as f32,
+                    y: (home.top - self.window_rect.top) as f32,
+                };
+                if self.visual.set_shape(tsize, offset, radius, hang, shoulder, true).is_ok() {
+                    self.target_rect = home;
+                    self.animating = true;
+                }
+            }
+        }
+        if had {
+            self.side_fading = true;
+            self.update_hit_region();
+            unsafe {
+                SetTimer(Some(self.hwnd()), TIMER_SIDE_CLEAR, SIDE_FADE_MS, None);
+            }
+        } else {
+            self.side_rect = None;
+            self.update_hit_region();
+        }
+    }
+
+    fn draw_side_bubble(&mut self) {
+        let Some((bubble, _)) = self.side_bubble.clone() else {
+            self.side_rect = None;
+            let _ = self.visual.set_side_bubble(None, true);
+            self.update_hit_region();
+            return;
+        };
+        let s = self.monitor.scale;
+        let home = island_rect(self.monitor.rect, s, &self.cfg.current.island, self.size);
+        let win_w_dip = self.window_rect.width() as f32 / s;
+        let main_w_dip = home.width() as f32 / s;
+        let main_h_dip = home.height() as f32 / s;
+        // Match Island 2's height and width uniformly across all dual-bubble
+        // combinations so both islands sit flush with identical proportions.
+        let ideal_w = 148.0_f32;
+        let ideal_h = main_h_dip.clamp(44.0, 60.0);
+        let pair_w_dip = main_w_dip + SIDE_GAP_DIP + ideal_w;
+        // Center the dual-bubble pair inside the overlay window when it fits
+        // so Island 2 gets full legible width beside a 380 DIP notification.
+        let (want_main, w_dip, h_dip) = if self.size != SizeClass::Expanded && pair_w_dip <= win_w_dip - 16.0 {
+            let left_px = ((win_w_dip - pair_w_dip) * 0.5 * s).round() as i32;
+            let shifted = RectI {
+                left: self.window_rect.left + left_px,
+                top: home.top,
+                right: self.window_rect.left + left_px + home.width(),
+                bottom: home.bottom,
+            };
+            (shifted, ideal_w, ideal_h)
+        } else {
+            let ox_home = home.left - self.window_rect.left;
+            let avail_dip = ((self.window_rect.width() - (ox_home + home.width())) as f32 / s - SIDE_GAP_DIP).max(0.0);
+            let compact = avail_dip.min(48.0);
+            (home, compact, compact)
+        };
+        if self.target_rect != want_main {
+            let (radius, hang, shoulder) = shape_of(&self.cfg.current.island, self.size, s);
+            let tsize = Vector2 { x: want_main.width() as f32, y: want_main.height() as f32 };
+            let offset = Vector2 {
+                x: (want_main.left - self.window_rect.left) as f32,
+                y: (want_main.top - self.window_rect.top) as f32,
+            };
+            if self.visual.set_shape(tsize, offset, radius, hang, shoulder, true).is_ok() {
+                self.target_rect = want_main;
+                self.animating = true;
+            }
+        }
+        let main_w = self.target_rect.width() as f32;
+        let main_h = self.target_rect.height() as f32;
+        let (ox, oy) = self.island_origin();
+        let (w_px, h_px) = ((w_dip * s).round(), (h_dip * s).round());
+        let side_x = (ox as f32 + main_w + SIDE_GAP_DIP * s).round();
+        let side_y = (oy as f32 + (main_h - h_px) * 0.5).round().max(0.0);
+        // Only display when it fits cleanly inside the overlay window frame.
+        if w_dip < 42.0 || side_x + w_px > self.window_rect.width() as f32 {
+            self.side_rect = None;
+            let _ = self.visual.set_side_bubble(None, true);
+            self.update_hit_region();
+            return;
+        }
+        let pad = (2.0 * s).ceil() as i32;
+        self.side_rect = Some(RectI {
+            left: (side_x as i32 - pad).max(0),
+            top: (side_y as i32 - pad).max(0),
+            right: (side_x as i32 + w_px as i32 + pad).min(self.window_rect.width()),
+            bottom: (side_y as i32 + h_px as i32 + pad).min(self.window_rect.height()),
+        });
+        if self.side_surface_px != (w_px as u32, h_px as u32) {
+            if self.visual.resize_side_content(&self.dev, w_px, h_px).is_ok() {
+                self.side_surface_px = (w_px as u32, h_px as u32);
+            }
+        }
+        match &bubble {
+            SideBubble::Notif { aumid, app, avatar, .. } => {
+                let key = format!("side:{aumid}:{app}");
+                if self.side_thumb.as_ref().is_none_or(|(k, _)| k != &key) {
+                    self.side_thumb = crate::notifications::panel::app_icon_for(&self.dev, aumid, app, avatar.as_deref()).map(|bmp| (key, bmp));
+                }
+            }
+            SideBubble::Volume { .. } | SideBubble::Status { .. } => self.side_thumb = None,
+        }
+        let theme = self.island_theme();
+        let thumb_ref = self.side_thumb.as_ref().map(|(_, b)| b);
+        let full = RectF { x: 0.0, y: 0.0, w: w_dip, h: h_dip };
+        let _ = draw_on(self.visual.side_surface(), &self.dev.dwrite, &self.text, &theme, s, |p| match &bubble {
+            SideBubble::Volume { level, muted } => {
+                let glyph = crate::controls::panel::volume_glyph(*level, *muted);
+                let col = if *muted { theme.subtext } else { theme.accent };
+                let txt = if *muted { "Tắt".into() } else { format!("{}%", (level * 100.0).round() as u32) };
+                let tall = h_dip >= 52.0;
+                let st = TextStyle {
+                    size: if tall { 17.5 } else { 14.5 },
+                    weight: 700,
+                    color: theme.text,
+                    align: crate::ui::painter::Align::Center,
+                    mono: true,
+                    ..TextStyle::default()
+                };
+                if w_dip >= 84.0 {
+                    let row_h = if tall { 22.0 } else { 18.0 };
+                    let gap_v = if tall { 6.0 } else { 4.0 };
+                    let bar_h = if tall { 6.0 } else { 4.5 };
+                    let top_y = (h_dip - (row_h + gap_v + bar_h)) * 0.5;
+                    let tw = p.text_width(&txt, &st);
+                    let icon_w = if tall { 18.0 } else { 16.0 };
+                    let gap = 6.0;
+                    let start_x = ((w_dip - (icon_w + gap + tw)) * 0.5).max(16.0);
+                    p.icon(glyph, RectF { x: start_x, y: top_y, w: icon_w, h: row_h }, if tall { 16.5 } else { 14.5 }, col);
+                    p.text(&txt, RectF { x: start_x + icon_w + gap, y: top_y, w: tw + 2.0, h: row_h }, &st);
+                    let bar = RectF { x: 20.0, y: top_y + row_h + gap_v, w: (w_dip - 40.0).max(20.0), h: bar_h };
+                    if !*muted && *level > 0.01 {
+                        let fx = bar.x + bar.w * level.clamp(0.0, 1.0);
+                        let glow_rad = corner_radius(&self.cfg.current.island, self.size, 1.0).min(h_dip * 0.5);
+                        p.glow_in_round_rect(full, glow_rad, fx, bar.y + bar.h * 0.5, 11.0, crate::config::Rgba(col.0, col.1, col.2, 0x42));
+                    }
+                    p.progress(bar, if *muted { 0.0 } else { *level }, col);
+                } else {
+                    p.icon(glyph, RectF { x: 0.0, y: 6.0, w: w_dip, h: 18.0 }, 14.0, col);
+                    p.text(&txt, RectF { x: 4.0, y: 24.0, w: w_dip - 8.0, h: 18.0 }, &TextStyle { size: 11.0, ..st });
+                }
+            }
+            SideBubble::Status { glyph, label, active } => {
+                let col = if *active { theme.accent } else { theme.subtext };
+                let tall = h_dip >= 52.0;
+                let st = TextStyle {
+                    size: if tall { 15.5 } else { 13.5 },
+                    weight: 700,
+                    color: theme.text,
+                    align: crate::ui::painter::Align::Center,
+                    ..TextStyle::default()
+                };
+                if w_dip >= 84.0 {
+                    let tw = p.text_width(label, &st);
+                    let icon_w = 18.0;
+                    let gap = 7.0;
+                    let start_x = ((w_dip - (icon_w + gap + tw)) * 0.5).max(16.0);
+                    p.icon(*glyph, RectF { x: start_x, y: 0.0, w: icon_w, h: h_dip }, if tall { 17.0 } else { 15.0 }, col);
+                    p.text(label, RectF { x: start_x + icon_w + gap, y: 0.0, w: tw + 2.0, h: h_dip }, &st);
+                } else {
+                    p.icon(*glyph, full.inset(12.0), 16.0, col);
+                }
+            }
+            SideBubble::Notif { app, title, glyph, .. } => {
+                let wide = w_dip >= 104.0;
+                let icon_side = if h_dip >= 52.0 { 28.0 } else { 24.0 };
+                let icon_box = if wide {
+                    RectF { x: 15.0, y: (h_dip - icon_side) * 0.5, w: icon_side, h: icon_side }
+                } else {
+                    full.inset(11.0)
+                };
+                if let Some(bmp) = thumb_ref {
+                    p.scaled_image(bmp, icon_box);
+                } else if *glyph == '\u{E99A}' {
+                    p.ai_sparkle(icon_box.x + icon_box.w * 0.5, icon_box.y + icon_box.h * 0.5, 9.0, theme.accent);
+                } else {
+                    p.icon(*glyph, icon_box, 15.0, theme.accent);
+                }
+                if wide {
+                    let tx = icon_box.x + icon_box.w + 8.0;
+                    let tw = (w_dip - tx - 19.0).max(0.0);
+                    let ty = (h_dip - 30.0) * 0.5;
+                    let head = if app.is_empty() { title.as_str() } else { app.as_str() };
+                    p.text(
+                        head,
+                        RectF { x: tx, y: ty, w: tw, h: 15.0 },
+                        &TextStyle { size: 11.5, weight: 600, color: theme.text, ..TextStyle::default() },
+                    );
+                    p.text(
+                        title,
+                        RectF { x: tx, y: ty + 15.0, w: tw, h: 15.0 },
+                        &TextStyle { size: 10.5, weight: 400, color: theme.subtext, ..TextStyle::default() },
+                    );
+                    p.circle(w_dip - 13.0, (h_dip * 0.25).max(11.0), 3.0, crate::config::Rgba(0xFF, 0x45, 0x3A, 0xFF));
+                } else {
+                    p.circle(w_dip - 11.0, 11.0, 3.0, crate::config::Rgba(0xFF, 0x45, 0x3A, 0xFF));
+                }
+            }
+        });
+        let rad = if w_dip < 84.0 {
+            (h_px * 0.5).round()
+        } else {
+            corner_radius(&self.cfg.current.island, self.size, s).min(h_px * 0.5).round()
+        };
+        let prev_gen = self.visual.anim_gen();
+        let _ = self.visual.set_side_bubble(
+            Some((Vector2 { x: w_px, y: h_px }, Vector2 { x: side_x, y: side_y }, rad)),
+            true,
+        );
+        if self.visual.anim_gen() != prev_gen {
+            self.animating = true;
+        }
+        self.update_hit_region();
+    }
+
     /// Queues a popup and shows it unless the island is open, hidden or paused.
     fn push_popup(&mut self, k: PopupKind) {
         if self.paused || self.presence == Presence::Hidden || self.size == SizeClass::Expanded {
             return;
         }
+        // Dual-bubble mode (Apple Dynamic Island style): keep the primary popup
+        // intact and mirror any concurrent popup of a different kind on `island2`.
+        if let Some(cur) = self.popups.peek() {
+            let same_kind = std::mem::discriminant(cur) == std::mem::discriminant(&k);
+            let cur_is_vol = matches!(cur, PopupKind::Volume { .. } | PopupKind::AppVolume { .. });
+            if !same_kind {
+                match &k {
+                    PopupKind::Volume { level, muted } | PopupKind::AppVolume { level, muted, .. } if !cur_is_vol => {
+                        self.show_side_bubble(SideBubble::Volume { level: *level, muted: *muted });
+                        return;
+                    }
+                    PopupKind::Caps(on) => {
+                        self.show_side_bubble(SideBubble::Status {
+                            glyph: '\u{E765}',
+                            label: if *on { "Bật".into() } else { "Tắt".into() },
+                            active: *on,
+                        });
+                        return;
+                    }
+                    PopupKind::Mic(muted) => {
+                        self.show_side_bubble(SideBubble::Status {
+                            glyph: if *muted { '\u{EC54}' } else { '\u{E720}' },
+                            label: if *muted { "Tắt".into() } else { "Bật".into() },
+                            active: !*muted,
+                        });
+                        return;
+                    }
+                    PopupKind::Brightness(b) => {
+                        self.show_side_bubble(SideBubble::Status {
+                            glyph: '\u{E706}',
+                            label: format!("{b}%"),
+                            active: true,
+                        });
+                        return;
+                    }
+                    PopupKind::Notification { aumid, app, title, avatar, .. } => {
+                        self.show_side_bubble(SideBubble::Notif {
+                            aumid: aumid.clone(),
+                            app: app.clone(),
+                            title: title.clone(),
+                            avatar: avatar.clone(),
+                            glyph: '\u{EA8F}',
+                        });
+                    }
+                    PopupKind::Note { glyph, title, detail, target } => {
+                        self.show_side_bubble(SideBubble::Notif {
+                            aumid: String::new(),
+                            app: if target.is_some() { "Antigravity".into() } else { title.clone() },
+                            title: if target.is_some() { title.clone() } else { detail.clone() },
+                            avatar: None,
+                            glyph: *glyph,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
         let dur = self.cfg.current.popups.duration_ms as u64;
         if k.doubles_windows() {
             popup::osd::keep_away(dur.max(OSD_AWAY_MS));
         }
+        let pulse_accent = (!matches!(k, PopupKind::Volume { .. } | PopupKind::AppVolume { .. } | PopupKind::Brightness(_))).then(|| self.popup_accent(&k));
+        let before_showing = self.popups.peek().cloned();
+        let replacing_popup = self.size == SizeClass::Popup && k.size() == SizeClass::Popup;
         self.popups.push(k, Self::now_ms(), dur);
+        let became_current = self.popups.peek() != before_showing.as_ref();
         self.show_current_popup();
+        if became_current
+            && let Some(accent) = pulse_accent
+        {
+            let s = self.monitor.scale;
+            let (ox, oy) = self.island_origin();
+            let (w, h) = (self.target_rect.width() as f32, self.target_rect.height() as f32);
+            let center = Vector2 { x: ox as f32 + w * 0.5, y: oy as f32 + h * 0.5 };
+            let drop = (7.0 * s).min(oy.max(0) as f32);
+            let _ = self.visual.pulse_arrival(accent, center, drop);
+            self.animating = true;
+            self.update_hit_region();
+            if replacing_popup {
+                let r = RectF { x: ox as f32, y: oy as f32, w, h };
+                let rad = crate::layout::corner_radius(&self.cfg.current.island, SizeClass::Popup, s);
+                let _ = self.visual.bloom(r, rad, (ox as f32 + 32.0 * s, oy as f32 + h * 0.5), crate::config::Rgba(accent.0, accent.1, accent.2, 0x38));
+            }
+        }
     }
 
     /// Shows the current popup (growing into popup size if needed) or, when
     /// none is left, returns to the closed island (or opens it if hovered).
     fn show_current_popup(&mut self) {
         let now = Self::now_ms();
-        let showing = self.popups.current(now).map(PopupKind::size);
+        let prev_approval = match self.popups.peek() {
+            Some(PopupKind::AgentApproval { id, .. }) => Some(*id),
+            _ => None,
+        };
+        let showing_kind = self.popups.current(now).cloned();
+        if let Some(prev_id) = prev_approval
+            && !matches!(showing_kind, Some(PopupKind::AgentApproval { id, .. }) if id == prev_id)
+        {
+            self.resolve_approval(prev_id, crate::agent::approval::ApprovalDecision::Fallback);
+        }
+        let showing = showing_kind.as_ref().map(PopupKind::size);
         let Some(size) = showing else {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd()), TIMER_POPUP);
             }
+            self.hide_side_bubble(false);
             if self.size.is_popup() {
                 if self.presence == Presence::Normal && self.cursor_inside() {
                     self.expand();
                 } else {
-                    let _ = self.visual.fade_content(0.0, FADE_OUT_MS, 0);
+                    let _ = self.visual.set_content_opacity(0.0);
                     if let Err(e) = self.place(self.rest_size(), true) {
                         log::debug(&format!("popup close failed: {e}"));
                     }
@@ -709,6 +1136,7 @@ impl App {
                 log::debug(&format!("popup place failed: {e}"));
                 return;
             }
+            let _ = self.visual.settle_content();
             self.apply_visibility();
             self.redraw();
             let _ = self.visual.fade_content(1.0, FADE_IN_MS, FADE_IN_DELAY_MS);
@@ -823,21 +1251,50 @@ impl App {
             return;
         }
         let hidden = self.paused || matches!(self.presence, Presence::Hidden | Presence::Dodged);
-        if hidden || self.size == SizeClass::Level || (self.animating && self.size != SizeClass::Popup) {
+        let level_scrollable = self.size == SizeClass::Level
+            && matches!(self.popups.peek(), Some(PopupKind::Volume { .. } | PopupKind::AppVolume { .. }));
+        if hidden || (self.size == SizeClass::Level && !level_scrollable) {
             overlay::set_click_through(self.hwnd(), true);
-        overlay::set_allow_click_activate(false);
-        overlay::set_activatable(self.hwnd(), false);
+            overlay::set_allow_click_activate(false);
+            overlay::set_activatable(self.hwnd(), false);
             self.clip(None);
             return;
         }
-        let r = rest_click_rect(self.target_rect, self.window_rect, self.monitor.scale);
+        if self.animating || self.side_fading {
+            // Leave the full overlay window unclipped mid-transition so springs
+            // and side-bubble fades never get sliced into flat squares.
+            self.clip(None);
+            overlay::set_click_through(self.hwnd(), !matches!(self.size, SizeClass::Popup | SizeClass::Approval) && !level_scrollable);
+            return;
+        }
+        let mut r = rest_click_rect(self.target_rect, self.window_rect, self.monitor.scale);
+        if let Some(sr) = self.side_rect {
+            let pad = (12.0 * self.monitor.scale).ceil() as i32;
+            r = RectI {
+                left: r.left.min((sr.left - pad).max(0)),
+                top: r.top.min((sr.top - pad).max(0)),
+                right: r.right.max((sr.right + pad).min(self.window_rect.width())),
+                bottom: r.bottom.max((sr.bottom + pad).min(self.window_rect.height())),
+            };
+        }
         self.clip(Some(r));
         overlay::set_click_through(self.hwnd(), false);
     }
 
-    /// A shape animation finished: fade the closed island's content back in.
-    fn finish_shrink(&mut self) {
+    /// A shape/bounce/fade animation finished: ignore stale generations so
+    /// interrupted transitions never re-enable tight `SetWindowRgn` mid-flight.
+    fn finish_shrink(&mut self, seq: u64) {
+        if seq != 0 && seq != self.visual.anim_gen() {
+            return;
+        }
         self.animating = false;
+        if self.side_fading {
+            self.side_fading = false;
+            self.side_rect = None;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd()), TIMER_SIDE_CLEAR);
+            }
+        }
         if let Err(e) = self.visual.settle_content() {
             log::debug(&format!("content settle failed: {e}"));
         }
@@ -866,34 +1323,62 @@ impl App {
         let active = self.active;
         let order: Vec<PanelId> = self.panels.iter().map(|p| p.id()).collect();
         let popup_kind = self.popups.current(Self::now_ms()).cloned();
-        let popup_thumb_path = popup_kind.as_ref().and_then(|k| match k {
-            PopupKind::Notification { avatar: Some(p), .. } => Some(p.clone()),
-            PopupKind::Screenshot { path, .. } => Some(path.clone()),
-            _ => None,
-        });
-        match popup_thumb_path {
-            Some(path) => {
-                if self.popup_thumb.as_ref().is_none_or(|(p, _)| p != &path) {
-                    self.popup_thumb = std::fs::read(&path)
-                        .ok()
-                        .and_then(|b| crate::render::image::decode_art(&self.dev, &b, 128).ok())
-                        .map(|art| (path, art.bitmap));
+        match popup_kind.as_ref() {
+            Some(PopupKind::Notification { aumid, app, avatar, .. }) => {
+                let key = format!("notif:{aumid}:{app}");
+                if self.popup_thumb.as_ref().is_none_or(|(p, _)| p != &key) {
+                    self.popup_thumb = crate::notifications::panel::app_icon_for(&self.dev, aumid, app, avatar.as_deref()).map(|b| (key, b));
                 }
             }
-            None => self.popup_thumb = None,
+            Some(PopupKind::AppVolume { app, .. }) => {
+                let key = format!("appvol:{app}");
+                if self.popup_thumb.as_ref().is_none_or(|(p, _)| p != &key) {
+                    self.popup_thumb = crate::notifications::panel::app_icon_for(&self.dev, "", app, None).map(|b| (key, b));
+                }
+            }
+            Some(PopupKind::Note { glyph, target, .. }) if target.is_some() || *glyph == '\u{E99A}' || *glyph == '\u{E9D9}' => {
+                let key = "note:Antigravity".to_string();
+                if self.popup_thumb.as_ref().is_none_or(|(p, _)| p != &key) {
+                    self.popup_thumb = crate::notifications::panel::app_icon_for(&self.dev, "", "Antigravity", None).map(|b| (key, b));
+                }
+            }
+            Some(PopupKind::AgentApproval { .. }) => {
+                let key = "note:Antigravity".to_string();
+                if self.popup_thumb.as_ref().is_none_or(|(p, _)| p != &key) {
+                    self.popup_thumb = crate::notifications::panel::app_icon_for(&self.dev, "", "Antigravity", None).map(|b| (key, b));
+                }
+            }
+            Some(PopupKind::Screenshot { path, .. }) => {
+                if self.popup_thumb.as_ref().is_none_or(|(p, _)| p != path) {
+                    self.popup_thumb = std::fs::read(path)
+                        .ok()
+                        .and_then(|b| crate::render::image::decode_art(&self.dev, &b, 128).ok())
+                        .map(|art| (path.clone(), art.bitmap));
+                }
+            }
+            _ => self.popup_thumb = None,
         }
         let live = self.panels.iter().find_map(|p| p.live());
         // Without a picture there is no colour of its own to take.
         self.follow_music_colour(live.as_ref().filter(|l| l.art.is_some()).map(|l| l.color));
         let popup_thumb_ref = self.popup_thumb.as_ref().map(|(_, b)| b);
+        let hover_dip = self.hover_dip;
         let panels = &mut self.panels;
         let mut hits = Vec::new();
         let radius_dip = crate::layout::corner_radius(&self.cfg.current.island, size, 1.0);
         let res = draw_on(self.visual.content_surface(), &self.dev.dwrite, &self.text, &theme, self.monitor.scale, |p| {
             match size {
                 SizeClass::Expanded => {
-                    let area = draw_tabs(p, full, &order, order[active], &mut hits);
+                    let area = draw_tabs(p, full, &order, order[active], hover_dip, &mut hits);
                     panels[active].draw(p, area, &mut hits);
+                    if let Some((hx, hy)) = hover_dip
+                        && let Some(h) = hits.iter().rev().find(|h| h.rect.contains(hx, hy))
+                        && !matches!(h.action, Action::SelectTab(_))
+                    {
+                        let r = h.rect;
+                        let rad = (r.h / 2.0).min(12.0);
+                        p.round_rect(r, rad, crate::config::Rgba(theme.text.0, theme.text.1, theme.text.2, 0x10));
+                    }
                 }
                 SizeClass::Slim => {
                     draw_slim(p, full, &theme, live.as_ref().map(|l| l.color));
@@ -902,22 +1387,48 @@ impl App {
                     let indicators: Vec<_> = panels.iter().filter_map(|p| p.strip_indicator()).collect();
                     draw_idle(p, full, &theme, &indicators, panels.iter().find_map(|p| p.countdown()));
                 }
-                SizeClass::Level | SizeClass::Popup if popup_kind.is_some() => {
+                SizeClass::Level | SizeClass::Popup | SizeClass::Approval if popup_kind.is_some() => {
                     if let Some(k) = &popup_kind {
                         popup::draw(p, full, k, popup_thumb_ref);
                     }
                 }
                 SizeClass::Collapsed if live.is_some() => {
                     if let Some(l) = &live {
-                        let r = RectF { x: full.x + LIVE_PAD, y: (full.h - LIVE_ART) / 2.0, w: LIVE_ART, h: LIVE_ART };
+                        let art_side = LIVE_ART.min((full.h - 10.0).max(18.0));
+                        let r = RectF { x: full.x + LIVE_PAD, y: (full.h - art_side) / 2.0, w: art_side, h: art_side };
+                        p.glow_in_round_rect(full, radius_dip, r.x + r.w * 0.5, r.y + r.h * 0.5, art_side * 1.35, crate::config::Rgba(l.color.0, l.color.1, l.color.2, 0x3A));
                         match &l.art {
-                            Some(bmp) => p.image(bmp, r, 7.0),
-                            None => p.icon('\u{E8D6}', r, 13.0, l.color),
+                            Some(bmp) => p.image(bmp, r, 8.0),
+                            None => p.icon('\u{E8D6}', r, 14.0, l.color),
+                        }
+                        p.stroke_round_rect_fresnel(r.inset(0.5), 7.5, 1.0, 0.9);
+                        let tx = r.x + r.w + 10.0;
+                        let right = full.x + full.w - LIVE_PAD - LIVE_BARS_W - 10.0;
+                        let tw = (right - tx).max(0.0);
+                        if tw > 40.0 && !l.title.is_empty() {
+                            if !l.artist.is_empty() && full.h >= 36.0 {
+                                p.text(
+                                    &l.title,
+                                    RectF { x: tx, y: full.y + (full.h - 28.0) * 0.5, w: tw, h: 15.0 },
+                                    &TextStyle { size: 11.5, weight: 600, color: theme.text, ..TextStyle::default() },
+                                );
+                                p.text(
+                                    &l.artist,
+                                    RectF { x: tx, y: full.y + (full.h - 28.0) * 0.5 + 14.0, w: tw, h: 13.0 },
+                                    &TextStyle { size: 10.0, weight: 400, color: theme.subtext, ..TextStyle::default() },
+                                );
+                            } else {
+                                p.text(
+                                    &l.title,
+                                    RectF { x: tx, y: full.y, w: tw, h: full.h },
+                                    &TextStyle { size: 12.0, weight: 600, color: theme.text, ..TextStyle::default() },
+                                );
+                            }
                         }
                     }
                 }
                 // A popup on its way out has nothing left to show.
-                SizeClass::Level | SizeClass::Popup => {}
+                SizeClass::Level | SizeClass::Popup | SizeClass::Approval => {}
                 SizeClass::Collapsed => {
                     let indicators: Vec<_> = panels.iter().filter_map(|p| p.strip_indicator()).collect();
                     let mut x = full.x + full.w - 14.0 - 16.0 * indicators.len() as f32;
@@ -962,7 +1473,7 @@ impl App {
                 let (w, h) = island_size_dip(&self.cfg.current.island, SizeClass::Collapsed);
                 let sh = crate::layout::shoulder_dip(&self.cfg.current.island, SizeClass::Collapsed);
                 let s = self.monitor.scale;
-                Some(((w - sh - LIVE_PAD - 4.0 - LIVE_BARS_W) * s, (h - LIVE_BARS_H) / 2.0 * s, LIVE_BARS_H * s, s, l.color))
+                Some(((w - sh - LIVE_PAD - LIVE_BARS_W) * s, (h - LIVE_BARS_H) / 2.0 * s, LIVE_BARS_H * s, s, l.color))
             }
             _ => None,
         };
@@ -999,7 +1510,10 @@ impl App {
         if self.paused || self.presence == Presence::Hidden || self.size == SizeClass::Expanded {
             return;
         }
+        let _ = self.visual.lift(0.0);
+        self.hide_side_bubble(false);
         self.popups.clear();
+        self.resolve_all_approvals(crate::agent::approval::ApprovalDecision::Fallback);
         unsafe {
             let _ = KillTimer(Some(self.hwnd()), TIMER_POPUP);
         }
@@ -1112,6 +1626,34 @@ impl App {
         (x as f32 / self.monitor.scale, y as f32 / self.monitor.scale)
     }
 
+    /// Adjusts the active media app's volume (falling back to master volume)
+    /// when scrolling the mouse wheel over the closed Dynamic Island pill.
+    fn scroll_pill_volume(&mut self, step: f32) {
+        if step.abs() < f32::EPSILON {
+            return;
+        }
+        let Ok(audio) = crate::controls::audio::Audio::new() else { return };
+        if let Some(app_id) = self.panels.iter().find_map(|p| p.active_audio_app()) {
+            let friendly = crate::music::panel::app_name(&app_id);
+            let stem = friendly.to_ascii_lowercase();
+            let raw_stem = app_id.rsplit(['!', '\\', '/']).next().unwrap_or(&app_id);
+            let raw_stem = raw_stem.strip_suffix(".exe").or_else(|| raw_stem.strip_suffix(".EXE")).unwrap_or(raw_stem);
+            if let Some((name, next)) = audio.step_app_volume(&[], &stem, step).or_else(|| audio.step_app_volume(&[], raw_stem, step)) {
+                let label = if friendly.is_empty() { name } else { friendly };
+                self.push_popup(PopupKind::AppVolume { app: label, level: next, muted: next <= 0.001 });
+                return;
+            }
+        }
+        if let Some((cur, _)) = audio.volume() {
+            let next = (cur + step).clamp(0.0, 1.0);
+            if audio.set_volume(next).is_ok() {
+                let muted = next <= 0.001;
+                let _ = audio.set_speaker_mute(muted);
+                self.push_popup(PopupKind::Volume { level: next, muted });
+            }
+        }
+    }
+
     fn drag_to(&mut self, x: f32, done: bool) {
         let Some((r, base)) = &self.dragging else { return };
         let f = ((x - r.x) / r.w).clamp(0.0, 1.0);
@@ -1193,6 +1735,9 @@ impl App {
             AppEvent::Volume { level, muted } if self.cfg.current.popups.volume => {
                 self.push_popup(PopupKind::Volume { level, muted });
             }
+            AppEvent::AppVolume { app, level, muted } => {
+                self.push_popup(PopupKind::AppVolume { app, level, muted });
+            }
             AppEvent::MicMuted(m) if self.cfg.current.popups.mic => self.push_popup(PopupKind::Mic(m)),
             AppEvent::CapsLock(on) if self.cfg.current.popups.caps_lock => self.push_popup(PopupKind::Caps(on)),
             AppEvent::Brightness(b) if self.cfg.current.popups.brightness => {
@@ -1200,6 +1745,28 @@ impl App {
             }
             AppEvent::Bluetooth { name, connected, battery, kind } if self.cfg.current.popups.bluetooth => {
                 self.push_popup(PopupKind::Bluetooth { name, connected, battery, kind });
+            }
+            AppEvent::AgentApproval(req) => {
+                if self.paused || self.presence == Presence::Hidden || self.size == SizeClass::Expanded {
+                    let _ = req.reply.send(crate::agent::approval::ApprovalDecision::Fallback);
+                } else if crate::agent::approval::is_antigravity_foreground() {
+                    let _ = req.reply.send(crate::agent::approval::ApprovalDecision::Fallback);
+                    self.push_popup(PopupKind::Note {
+                        glyph: '\u{E99A}',
+                        title: "Cần xác nhận trong IDE".into(),
+                        detail: req.detail,
+                        target: Some("Antigravity".into()),
+                    });
+                } else {
+                    let id = req.id;
+                    self.approvals.insert(id, req.reply);
+                    self.push_popup(PopupKind::AgentApproval {
+                        id,
+                        tool: req.tool,
+                        title: req.title,
+                        detail: req.detail,
+                    });
+                }
             }
             AppEvent::Media(_)
             | AppEvent::AgentChanged
@@ -1309,6 +1876,8 @@ impl App {
     fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
         if paused {
+            self.popups.clear();
+            self.resolve_all_approvals(crate::agent::approval::ApprovalDecision::Fallback);
             self.collapse();
         }
         self.apply_visibility();
@@ -1567,7 +2136,7 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_APP_ANIM_DONE => {
-                self.finish_shrink();
+                self.finish_shrink(wparam.0 as u64);
                 Some(LRESULT(0))
             }
             WM_APP_FOREGROUND => {
@@ -1581,7 +2150,7 @@ impl App {
             }
             WM_LBUTTONDOWN => {
                 if self.size != SizeClass::Expanded {
-                    if self.size == SizeClass::Popup {
+                    if matches!(self.size, SizeClass::Popup | SizeClass::Approval) {
                         self.popup_pressed = true;
                         let (x, y) = self.dip_from_lparam(lparam);
                         if let Some(PopupKind::Screenshot { path, .. }) = self.popups.peek() {
@@ -1798,6 +2367,13 @@ impl App {
                 }
                 Some(LRESULT(0))
             }
+            WM_MOUSEWHEEL if !matches!(self.size, SizeClass::Expanded | SizeClass::Approval) => {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let fine = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0)) < 0 };
+                let step = if fine { 0.01 } else { 0.05 } * (delta as f32 / 120.0);
+                self.scroll_pill_volume(step);
+                Some(LRESULT(0))
+            }
             WM_MOUSEMOVE if self.size == SizeClass::Popup && self.popup_drag.is_some() => {
                 let (x, y) = self.dip_from_lparam(lparam);
                 if let Some((_, _, path)) = self.popup_drag.take_if(|(px, py, _)| (x - *px).hypot(y - *py) >= DRAG_START_DIP) {
@@ -1863,12 +2439,26 @@ impl App {
                 } else {
                     let _ = self.visual.lift(0.0);
                 }
+                if self.size == SizeClass::Expanded {
+                    let pt = self.dip_from_lparam(lparam);
+                    let idx = self.hits.iter().rposition(|h| h.rect.contains(pt.0, pt.1));
+                    self.hover_dip = Some(pt);
+                    if idx != self.hover_hit_idx {
+                        self.hover_hit_idx = idx;
+                        self.redraw();
+                    }
+                }
                 self.track_leave();
                 Some(LRESULT(0))
             }
             WM_MOUSELEAVE => {
                 self.tracking_leave = false;
                 let _ = self.visual.lift(0.0);
+                if self.hover_dip.take().is_some() || self.hover_hit_idx.take().is_some() {
+                    if self.size == SizeClass::Expanded {
+                        self.redraw();
+                    }
+                }
                 self.schedule_collapse();
                 Some(LRESULT(0))
             }
@@ -1888,6 +2478,19 @@ impl App {
             }
             WM_TIMER if wparam.0 == TIMER_POPUP => {
                 self.show_current_popup();
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wparam.0 == TIMER_SIDE => {
+                self.hide_side_bubble(true);
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wparam.0 == TIMER_SIDE_CLEAR => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd()), TIMER_SIDE_CLEAR);
+                }
+                self.side_fading = false;
+                self.side_rect = None;
+                self.update_hit_region();
                 Some(LRESULT(0))
             }
             WM_INPUT => {
@@ -1912,8 +2515,9 @@ impl App {
                     unsafe {
                         let _ = ReleaseCapture();
                     }
-                    if self.size == SizeClass::Popup {
-                        self.click_popup();
+                    if matches!(self.size, SizeClass::Popup | SizeClass::Approval) {
+                        let (x, y) = self.dip_from_lparam(lparam);
+                        self.click_popup(x, y);
                     }
                     return Some(LRESULT(0));
                 }

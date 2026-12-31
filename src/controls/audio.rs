@@ -175,6 +175,96 @@ impl Audio {
         self.for_each_app_session(target_pid, |vol| unsafe { vol.SetMute(muted, std::ptr::null()) })
     }
 
+    /// Returns lowercase executable stems that currently have a muted or 0% active audio session.
+    pub fn muted_exe_stems(&self) -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        let Ok(device) = (unsafe { self.enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }) else {
+            return out;
+        };
+        let Ok(mgr) = (unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }) else {
+            return out;
+        };
+        let Ok(list) = (unsafe { mgr.GetSessionEnumerator() }) else {
+            return out;
+        };
+        let count = unsafe { list.GetCount() }.unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctrl) = (unsafe { list.GetSession(i) }) else { continue };
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
+            if unsafe { ctrl2.IsSystemSoundsSession() } == S_OK || unsafe { ctrl2.GetState() }.ok() == Some(AudioSessionStateExpired) {
+                continue;
+            }
+            let pid = unsafe { ctrl2.GetProcessId() }.unwrap_or(0);
+            let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() else { continue };
+            let muted = unsafe { vol.GetMute() }.map(|b| b.as_bool()).unwrap_or(false)
+                || unsafe { vol.GetMasterVolume() }.unwrap_or(1.0) <= 0.001;
+            if muted
+                && let Some(stem) = super::system::exe_path(pid)
+                    .and_then(|p| std::path::Path::new(&p).file_stem().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()))
+            {
+                out.insert(stem);
+            }
+        }
+        out
+    }
+
+    /// Adjusts volume by `delta` for sessions matching any PID in `pids` or executable stem `exe_stem`.
+    /// Returns `(display_name, new_level)` when at least one active session matched.
+    pub fn step_app_volume(&self, pids: &[u32], exe_stem: &str, delta: f32) -> Option<(String, f32)> {
+        let device = unsafe { self.enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()? };
+        let mgr: IAudioSessionManager2 = unsafe { device.Activate(CLSCTX_ALL, None).ok()? };
+        let list = unsafe { mgr.GetSessionEnumerator().ok()? };
+        let count = unsafe { list.GetCount() }.unwrap_or(0);
+        let stem_lc = exe_stem.trim().to_ascii_lowercase();
+        let mut matched: Option<(String, f32)> = None;
+        for i in 0..count {
+            let Ok(ctrl) = (unsafe { list.GetSession(i) }) else { continue };
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
+            if unsafe { ctrl2.IsSystemSoundsSession() } == S_OK {
+                continue;
+            }
+            if unsafe { ctrl2.GetState() }.ok() == Some(AudioSessionStateExpired) {
+                continue;
+            }
+            let pid = unsafe { ctrl2.GetProcessId() }.unwrap_or(0);
+            if pid == 0 {
+                continue;
+            }
+            let pid_hit = pids.contains(&pid);
+            let exe = super::system::exe_path(pid);
+            let stem_hit = !stem_lc.is_empty()
+                && exe
+                    .as_deref()
+                    .and_then(|p| std::path::Path::new(p).file_stem().and_then(|s| s.to_str()))
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&stem_lc));
+            if !pid_hit && !stem_hit {
+                continue;
+            }
+            let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() else { continue };
+            let cur = unsafe { vol.GetMasterVolume() }.unwrap_or(1.0).clamp(0.0, 1.0);
+            let next = (cur + delta).clamp(0.0, 1.0);
+            let ok = unsafe {
+                let r = vol.SetMasterVolume(next, std::ptr::null());
+                if next > 0.0 && vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) {
+                    let _ = vol.SetMute(false, std::ptr::null());
+                }
+                r.is_ok()
+            };
+            if ok && matched.is_none() {
+                let display = unsafe { ctrl2.GetDisplayName() }
+                    .ok()
+                    .and_then(|p| unsafe {
+                        let s = p.to_string().ok();
+                        CoTaskMemFree(Some(p.0 as _));
+                        s
+                    })
+                    .unwrap_or_default();
+                matched = Some((clean_app_name(&display, exe.as_deref()), next));
+            }
+        }
+        matched
+    }
+
     fn for_each_app_session(&self, target_pid: u32, mut f: impl FnMut(&ISimpleAudioVolume) -> Result<()>) -> Result<()> {
         let device = unsafe { self.enumerator.GetDefaultAudioEndpoint(eRender, eConsole)? };
         let mgr: IAudioSessionManager2 = unsafe { device.Activate(CLSCTX_ALL, None)? };

@@ -1,10 +1,10 @@
-# PixelPerch: notes for coding agents and contributors
+# Vellun (PixelPerch & Smooth base): notes for coding agents and contributors
 
-A Dynamic-Island-style notch and a taskbar replacement ("the dock") for
-Windows 11. One Rust program of about 2 MB, no framework, no web view. The
-[README](README.md) says what it does for people; this file says how it works
-and what to watch out for. Keep it true: when you change something described
-here, change it here too.
+A Vietnamese Dynamic-Island-style notch and Liquid Glass taskbar replacement
+("the dock") for Windows 11, combining PixelPerch and Smooth modules. One Rust
+program of about 2 MB, no framework, no web view. The [README](README.md) says
+what it does for people; this file says how it works and what to watch out for.
+Keep it true: when you change something described here, change it here too.
 
 ## Commands
 
@@ -73,12 +73,13 @@ comments and order stay.
 | `app.rs`, `layout.rs`, `presence.rs`, `monitors.rs` | the island: sizes, when it hides, goes slim or opens, which screen |
 | `window/` | the overlay window, tray icon, hotkeys, keyboard hooks, watching other windows |
 | `render/`, `ui/` | compositor visuals, devices, pictures; painter, tabs, text field, logos |
-| `music/`, `search/`, `ai/`, `calendar/` (with reminders), `notes/`, `widgets/`, `wallpaper/`, `tools/`, `shelf/`, `taskmgr/`, `screentime/`, `clipboard/`, `notifications/`, `controls/` | one per tab |
+| `music/`, `agent/` (`agy` quota sorted by 5h remaining), `notes/` (`telex.rs`), `tools/` (`ocr.rs`), `shelf/`, `clipboard/`, `notifications/` (`otp.rs`, `avatar.rs`, URL button), `controls/` | the 8 active tabs |
+| `wallpaper/` | dynamic accent/tint colours from the desktop wallpaper (`"wallpaper"` theme) |
 | `popups/` | volume, brightness, Caps Lock and so on, and keeping Windows' own popups away |
 | `preview/` | Space on a file in Explorer |
-| `taskbar/` | the dock |
+| `taskbar/` (scroll-over-app volume) | the dock |
 | `settings/` | the Settings window |
-| `setup/`, `update/` | installing, package identity, removing; updates |
+| `setup/` (`updater.rs` SHA-256 verified GitHub Releases) | installing, package identity, removing, one-click updates |
 | `kept.rs`, `net.rs`, `log.rs`, `support.rs`, `autostart.rs` | small files in `data\`, web requests, debug output (never to disk), "this PC doesn't have that", starting with Windows |
 
 Every file starts with a `//!` comment saying what it is for. Read that first.

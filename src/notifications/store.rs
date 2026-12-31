@@ -81,6 +81,19 @@ fn exe_stem(exe: &str) -> &str {
     file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file)
 }
 
+/// Extracts the first `https://` or `http://` link from notification text.
+pub fn extract_first_url(title: &str, body: &str) -> Option<String> {
+    for src in [body, title] {
+        for word in src.split_whitespace() {
+            let trimmed = word.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';' | '.'));
+            if (trimmed.starts_with("https://") || trimmed.starts_with("http://")) && trimmed.len() > 10 {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Picks the best matching taskbar window for a notification or agent alert,
 /// preserving Z-order when multiple windows score equally.
 pub fn pick_target_hwnd(windows: &[crate::taskbar::tasks::TaskWindow], aumid: &str, app: &str, hint: &str) -> Option<isize> {
@@ -197,5 +210,15 @@ mod tests {
         assert_eq!(pick_target_hwnd(&wins, "Zalo.Desktop", "Zalo", "Tin nhắn mới"), Some(30));
         assert_eq!(pick_target_hwnd(&wins, "Microsoft.Mail", "Mail", "Hello"), Some(40));
         assert_eq!(pick_target_hwnd(&wins, "", "Telegram", "Hi"), None);
+    }
+
+    #[test]
+    fn extracts_first_safe_http_url_from_notification() {
+        assert_eq!(
+            extract_first_url("Họp nhóm", "Vào phòng tại (https://meet.google.com/abc-defg-hij).").as_deref(),
+            Some("https://meet.google.com/abc-defg-hij")
+        );
+        assert_eq!(extract_first_url("Cảnh báo", "file:///C:/Windows/win.ini"), None);
+        assert_eq!(extract_first_url("Chào", "Không có liên kết"), None);
     }
 }

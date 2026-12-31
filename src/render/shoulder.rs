@@ -8,17 +8,49 @@ use std::f32::consts::FRAC_PI_2;
 use windows::Foundation::Numerics::Vector2;
 use windows::Graphics::{IGeometrySource2D, IGeometrySource2D_Impl};
 use windows::UI::Composition::{CompositionBrush, CompositionPath, Compositor, ContainerVisual, SpriteVisual};
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED};
 use windows::Win32::Graphics::Direct2D::{ID2D1Factory, ID2D1Factory1, ID2D1Geometry};
 use windows::Win32::System::WinRT::Graphics::Direct2D::{IGeometrySource2DInterop, IGeometrySource2DInterop_Impl};
 use windows::core::{HSTRING, Interface, Ref, Result, implement};
 
 /// Hands a closed polygon to the compositor as a D2D geometry
 /// (CompositionPath needs this); rebuilt on whichever factory it asks for.
+fn smooth_shoulder_geo(factory: &ID2D1Factory, edge: Edge, s: f32, first: bool) -> Result<ID2D1Geometry> {
+    // Tangent-continuous cubic Bezier approximation of the quarter-circle hollow (kappa = 0.55228475).
+    const K: f32 = 0.552_284_75;
+    let map = |x: f32, y: f32| {
+        let px = if first { x } else { s - x };
+        match edge {
+            Edge::Top => Vector2 { x: px, y },
+            Edge::Bottom => Vector2 { x: px, y: s - y },
+            Edge::Left => Vector2 { x: y, y: px },
+            Edge::Right => Vector2 { x: s - y, y: px },
+        }
+    };
+    let p0 = map(0.0, 0.0);
+    let p1 = map(s, 0.0);
+    let p2 = map(s, s);
+    let c1 = map(s, s * (1.0 - K));
+    let c2 = map(s * K, 0.0);
+    unsafe {
+        let geo = factory.CreatePathGeometry()?;
+        let sink = geo.Open()?;
+        sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddLine(p1);
+        sink.AddLine(p2);
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: c1, point2: c2, point3: p0 });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        geo.cast()
+    }
+}
+
 #[implement(IGeometrySource2D, IGeometrySource2DInterop)]
 struct GeometrySource {
     geo: ID2D1Geometry,
-    pts: Vec<Vector2>,
+    edge: Edge,
+    size: f32,
+    first: bool,
 }
 
 impl IGeometrySource2D_Impl for GeometrySource_Impl {}
@@ -30,19 +62,7 @@ impl IGeometrySource2DInterop_Impl for GeometrySource_Impl {
 
     fn TryGetGeometryUsingFactory(&self, factory: Ref<ID2D1Factory>) -> Result<ID2D1Geometry> {
         let f = factory.ok()?;
-        polygon(f, &self.pts)
-    }
-}
-
-fn polygon(factory: &ID2D1Factory, pts: &[Vector2]) -> Result<ID2D1Geometry> {
-    unsafe {
-        let geo = factory.CreatePathGeometry()?;
-        let sink = geo.Open()?;
-        sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
-        sink.AddLines(&pts[1..]);
-        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-        sink.Close()?;
-        geo.cast()
+        smooth_shoulder_geo(f, self.edge, self.size, self.first)
     }
 }
 
@@ -111,9 +131,9 @@ pub fn body_clip(hang: Option<Edge>, size: Vector2, radius: f32, shoulder: f32) 
     }
 }
 
-fn path(factory: &ID2D1Factory1, pts: &[Vector2]) -> Result<CompositionPath> {
-    let geo = polygon(&factory.cast()?, pts)?;
-    let source: IGeometrySource2D = GeometrySource { geo, pts: pts.to_vec() }.into();
+fn path(factory: &ID2D1Factory1, edge: Edge, s: f32, first: bool) -> Result<CompositionPath> {
+    let geo = smooth_shoulder_geo(&factory.cast()?, edge, s, first)?;
+    let source: IGeometrySource2D = GeometrySource { geo, edge, size: s, first }.into();
     CompositionPath::Create(&source)
 }
 
@@ -173,7 +193,7 @@ impl Shoulders {
             for (i, p) in self.pieces.iter().enumerate() {
                 let first = i == 0;
                 p.root.SetSize(Vector2 { x: s, y: s })?;
-                let geo = self.c.CreatePathGeometryWithPath(&path(&self.factory, &shoulder_piece(edge, s, first))?)?;
+                let geo = self.c.CreatePathGeometryWithPath(&path(&self.factory, edge, s, first)?)?;
                 p.root.SetClip(&self.c.CreateGeometricClipWithGeometry(&geo)?)?;
                 let (ax, ay) = shoulder_corner(edge, first);
                 let a = self.c.CreateExpressionAnimationWithExpression(&HSTRING::from(EXPR))?;

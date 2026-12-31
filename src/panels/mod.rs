@@ -168,6 +168,10 @@ pub trait Panel {
     fn on_wheel(&mut self, _delta: i32) -> bool {
         false
     }
+    /// Active media source app identifier (for scrolling its volume on the pill).
+    fn active_audio_app(&self) -> Option<String> {
+        None
+    }
     /// The island was shown or hidden (fullscreen app, paused).
     fn on_visibility(&mut self, _visible: bool) {}
     /// Opens the panel's Bluetooth device view directly (when triggered by a Bluetooth popup).
@@ -195,6 +199,8 @@ pub struct Live {
     pub art: Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>,
     pub color: crate::config::Rgba,
     pub playing: bool,
+    pub title: String,
+    pub artist: String,
 }
 
 #[cfg(test)]

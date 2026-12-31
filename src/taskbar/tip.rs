@@ -37,11 +37,16 @@ const TEXT: f32 = 12.0;
 const MAX_W: f32 = 360.0;
 const MAX_LINES: usize = 4;
 const GAP: f32 = 8.0;
+/// Volume pill dimensions (DIP).
+const VOL_W: f32 = 196.0;
+const VOL_H: f32 = 44.0;
+const VOL_RADIUS: f32 = 14.0;
 
 /// The tip, when one is up.
 #[derive(Default)]
 pub struct Tip {
     shown: Option<TipWindow>,
+    volume_anchor: Option<RectI>,
 }
 
 impl Tip {
@@ -60,7 +65,40 @@ impl Tip {
         }
     }
 
+    /// Shows or updates in place a sleek per-app volume pill above `anchor` (no flicker).
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_volume(
+        &mut self,
+        dev: &RenderDevice,
+        cache: &TextCache,
+        theme: &Theme,
+        name: &str,
+        level: f32,
+        muted: bool,
+        anchor: RectI,
+        mon: &MonitorInfo,
+        side: Side,
+    ) {
+        if self.volume_anchor == Some(anchor)
+            && let Some(t) = &mut self.shown
+        {
+            if let Err(e) = t.paint_volume(dev, cache, theme, name, level, muted, mon.scale) {
+                log::debug(&format!("taskbar volume repaint failed: {e}"));
+            }
+            return;
+        }
+        self.hide();
+        match TipWindow::open_volume(dev, cache, theme, name, level, muted, anchor, mon, side) {
+            Ok(t) => {
+                self.volume_anchor = Some(anchor);
+                self.shown = Some(t);
+            }
+            Err(e) => log::debug(&format!("taskbar volume tip failed: {e}")),
+        }
+    }
+
     pub fn hide(&mut self) {
+        self.volume_anchor = None;
         self.shown = None;
     }
 }
@@ -72,7 +110,7 @@ pub fn tip_lines(text: &str) -> Vec<String> {
 
 struct TipWindow {
     hwnd: HWND,
-    _visual: IslandVisual,
+    visual: IslandVisual,
 }
 
 fn register_class() {
@@ -139,7 +177,7 @@ impl TipWindow {
             Ok(visual)
         })();
         match built {
-            Ok(visual) => Ok(TipWindow { hwnd, _visual: visual }),
+            Ok(visual) => Ok(TipWindow { hwnd, visual }),
             Err(e) => {
                 unsafe {
                     let _ = DestroyWindow(hwnd);
@@ -148,6 +186,85 @@ impl TipWindow {
             }
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_volume(
+        dev: &RenderDevice,
+        cache: &TextCache,
+        theme: &Theme,
+        name: &str,
+        level: f32,
+        muted: bool,
+        anchor: RectI,
+        mon: &MonitorInfo,
+        side: Side,
+    ) -> Result<TipWindow> {
+        register_class();
+        let s = mon.scale;
+        let px = |v: f32| (v * s).round() as i32;
+        let (w, h) = (px(VOL_W), px(VOL_H));
+        let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP;
+        let hwnd = unsafe {
+            CreateWindowExW(ex, CLASS, w!("PixelPerch volume"), WS_POPUP, 0, 0, w, h, None, None, Some(GetModuleHandleW(None)?.into()), None)?
+        };
+        let built = (|| {
+            let on = BOOL(1);
+            unsafe {
+                let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, (&on as *const BOOL).cast(), size_of::<BOOL>() as u32);
+            }
+            let mut visual = IslandVisual::new(dev, hwnd)?;
+            visual.set_pace(super::pace());
+            visual.set_theme(theme)?;
+            visual.resize_content(dev, w as f32, h as f32)?;
+            paint_volume_surface(&visual, dev, cache, theme, name, level, muted, s)?;
+            visual.set_shape(Vector2 { x: w as f32, y: h as f32 }, Vector2 { x: 0.0, y: 0.0 }, VOL_RADIUS * s, None, 0.0, false)?;
+            let r = geometry::beside(anchor, w, h, mon.rect, px(GAP), side);
+            let (ox, oy) = pop_origin(r, anchor);
+            visual.pop(Vector2 { x: ox, y: oy }, true)?;
+            unsafe {
+                SetWindowPos(hwnd, Some(HWND_TOPMOST), r.left, r.top, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE)?;
+            }
+            Ok(visual)
+        })();
+        match built {
+            Ok(visual) => Ok(TipWindow { hwnd, visual }),
+            Err(e) => {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_volume(&mut self, dev: &RenderDevice, cache: &TextCache, theme: &Theme, name: &str, level: f32, muted: bool, scale: f32) -> Result<()> {
+        paint_volume_surface(&self.visual, dev, cache, theme, name, level, muted, scale)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_volume_surface(visual: &IslandVisual, dev: &RenderDevice, cache: &TextCache, theme: &Theme, name: &str, level: f32, muted: bool, scale: f32) -> Result<()> {
+    let clamped = level.clamp(0.0, 1.0);
+    let pct = format!("{}%", (clamped * 100.0).round() as u32);
+    let is_off = muted || clamped <= 0.001;
+    let glyph = crate::controls::panel::volume_glyph(clamped, muted);
+    let bar_color = if is_off { theme.subtext } else { theme.accent };
+    draw_on(visual.content_surface(), &dev.dwrite, cache, theme, scale, |p| {
+        let pad = 12.0;
+        let top_y = 6.0;
+        let row_h = 16.0;
+        p.icon(glyph, RectF { x: pad, y: top_y, w: 16.0, h: row_h }, 12.0, bar_color);
+        let pct_st = TextStyle { size: 11.5, weight: 700, color: bar_color, align: Align::Right, mono: true, ..TextStyle::default() };
+        let pct_w = 38.0;
+        p.text(&pct, RectF { x: VOL_W - pad - pct_w, y: top_y, w: pct_w, h: row_h }, &pct_st);
+        let name_x = pad + 20.0;
+        let name_w = (VOL_W - pad - pct_w - name_x - 4.0).max(20.0);
+        let name_st = TextStyle { size: 11.5, weight: 600, color: theme.text, ..TextStyle::default() };
+        p.text(name, RectF { x: name_x, y: top_y, w: name_w, h: row_h }, &name_st);
+        let bar = RectF { x: pad, y: 26.0, w: VOL_W - 2.0 * pad, h: 12.0 };
+        p.slider(bar, if muted { 0.0 } else { clamped }, bar_color);
+    })
 }
 
 impl Drop for TipWindow {

@@ -64,7 +64,7 @@ pub enum Page {
 impl Page {
     pub fn install() -> Page {
         if build() < WINDOWS_11 {
-            return Page::Trouble("PixelPerch yêu cầu Windows 11.".into());
+            return Page::Trouble("Vellun yêu cầu Windows 11.".into());
         }
         Page::Install { dir: install::default_dir(), notifications: true }
     }
@@ -96,17 +96,17 @@ fn installed_page(done: std::result::Result<Option<Outcome>, String>) -> Page {
     let how = "Đưa chuột lên thanh nổi ở cạnh trên màn hình để mở. Ứng dụng tự khởi động cùng Windows; bạn có thể tùy chỉnh mọi thứ trong Cài đặt.";
     let later = |why: &str| format!("{how}\n\nThông báo chưa được thiết lập: {why}. Bạn có thể thiết lập sau trong thẻ Thông báo.");
     match done {
-        Ok(None | Some(Outcome::Done)) => Page::Done("PixelPerch đang chạy".into(), how.into()),
-        Ok(Some(Outcome::Declined)) => Page::Done("PixelPerch đang chạy".into(), later("chưa được cấp quyền")),
-        Ok(Some(Outcome::Failed(e))) => Page::Done("PixelPerch đang chạy".into(), later(e.trim().trim_end_matches('.'))),
+        Ok(None | Some(Outcome::Done)) => Page::Done("Vellun đang chạy".into(), how.into()),
+        Ok(Some(Outcome::Declined)) => Page::Done("Vellun đang chạy".into(), later("chưa được cấp quyền")),
+        Ok(Some(Outcome::Failed(e))) => Page::Done("Vellun đang chạy".into(), later(e.trim().trim_end_matches('.'))),
         Err(e) => Page::Trouble(e),
     }
 }
 
 fn removed_page(done: std::result::Result<(), String>, data: bool) -> Page {
     match done {
-        Ok(()) if data => Page::Done("Đã gỡ bỏ PixelPerch".into(), "Cài đặt và lịch sử cũng đã được xóa.".into()),
-        Ok(()) => Page::Done("Đã gỡ bỏ PixelPerch".into(), "Cài đặt của bạn vẫn được giữ lại cho lần sau.".into()),
+        Ok(()) if data => Page::Done("Đã gỡ bỏ Vellun".into(), "Cài đặt và lịch sử cũng đã được xóa.".into()),
+        Ok(()) => Page::Done("Đã gỡ bỏ Vellun".into(), "Cài đặt của bạn vẫn được giữ lại cho lần sau.".into()),
         Err(e) => Page::Trouble(e),
     }
 }
@@ -135,7 +135,7 @@ struct Win {
 pub fn show(page: Page) -> std::result::Result<(), String> {
     run(page).map_err(|e| {
         let text = HSTRING::from(format!("The window couldn't be opened.\n{}", e.message()));
-        unsafe { MessageBoxW(None, &text, w!("PixelPerch"), MB_OK | MB_ICONERROR) };
+        unsafe { MessageBoxW(None, &text, w!("Vellun"), MB_OK | MB_ICONERROR) };
         e.to_string()
     })
 }
@@ -169,7 +169,7 @@ fn create(page: Page) -> Result<HWND> {
             ..Default::default()
         };
         RegisterClassExW(&wc);
-        let title = if matches!(page, Page::Remove { .. }) { w!("Gỡ bỏ PixelPerch") } else { w!("Cài đặt PixelPerch") };
+        let title = if matches!(page, Page::Remove { .. }) { w!("Gỡ bỏ Vellun") } else { w!("Cài đặt Vellun") };
         let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, CLASS, title, STYLE, CW_USEDEFAULT, CW_USEDEFAULT, W as i32, H as i32, None, None, Some(instance.into()), None)?;
         let dpi = GetDpiForWindow(hwnd);
         centre(hwnd, dpi);
@@ -239,7 +239,7 @@ fn pick_folder(owner: HWND) -> Result<PathBuf> {
     unsafe {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
-        dialog.SetTitle(w!("Chọn thư mục cài đặt PixelPerch"))?;
+        dialog.SetTitle(w!("Chọn thư mục cài đặt Vellun"))?;
         // Fails too when it is closed without a choice.
         dialog.Show(Some(owner))?;
         let p = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
@@ -404,7 +404,7 @@ fn draw(p: &mut Painter, page: &Page, hits: &mut Vec<(RectF, Hit)>) {
             note(p, "Ứng dụng khởi động cùng Windows, chỉ cho tài khoản này.");
         }
         Page::Remove { dir, data } => {
-            draw_text(p, body, "Gỡ bỏ PixelPerch khỏi máy tính?", &format!("Thư mục hiện tại: {}", dir.display()));
+            draw_text(p, body, "Gỡ bỏ Vellun khỏi máy tính?", &format!("Thư mục hiện tại: {}", dir.display()));
             let r = RectF { y: body.y + 84.0, h: 64.0, ..body };
             draw_switch(p, r, "Xóa luôn cài đặt và lịch sử", "Lịch sử nhớ tạm và ảnh chụp màn hình", *data, hits);
         }
@@ -427,7 +427,7 @@ fn draw_head(p: &mut Painter) {
     p.round_rect(RectF { x: PAD, y: 38.0, w: 46.0, h: 18.0 }, 9.0, Rgba(0, 0, 0, 0xFF));
     p.circle(PAD + 37.0, 47.0, 3.4, accent);
     let title = TextStyle { size: 22.0, weight: 700, color: WHITE, ..TextStyle::default() };
-    p.text("PixelPerch", RectF { x: PAD + 60.0, y: 26.0, w: 240.0, h: 30.0 }, &title);
+    p.text("Vellun", RectF { x: PAD + 60.0, y: 26.0, w: 240.0, h: 30.0 }, &title);
     let sub = TextStyle { size: 12.0, color: faint(0x96), ..TextStyle::default() };
     p.text(concat!("Phiên bản ", env!("CARGO_PKG_VERSION")), RectF { x: PAD + 60.0, y: 55.0, w: 240.0, h: 18.0 }, &sub);
 }

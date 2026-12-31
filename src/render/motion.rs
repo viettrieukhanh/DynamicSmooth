@@ -155,9 +155,9 @@ impl Motion {
         Spring::new(omega * self.speed_k(), zeta)
     }
 
-    /// Opening or expanding a pill/panel.
+    /// Opening or expanding a pill/panel: crisp and settled in one smooth beat.
     pub fn panel(&self) -> Spring {
-        self.spring(15.0, 0.78)
+        self.spring(16.0, 0.96)
     }
 
     /// Closing or shrinking: critically damped so it never overshoots.

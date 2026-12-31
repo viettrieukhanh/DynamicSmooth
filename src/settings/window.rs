@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindowLongPtrW, HICON, IDC_ARROW, IMAGE_ICON, IsIconic, LR_DEFAULTCOLOR, LoadCursorW, LoadIconW, LoadImageW, MINMAXINFO,
     SM_CXSMICON, SM_CYSMICON, PostMessageW, RegisterClassExW, SW_RESTORE, SW_SHOWNORMAL,
     SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ACTIVATE,
-    WM_APP, WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
+    WM_APP, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
     WM_SIZE, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, Result, w};
@@ -55,6 +55,7 @@ const TOP: f32 = 78.0;
 const ROW_GAP: f32 = 8.0;
 const WHEEL_STEP: f32 = 60.0;
 const WHITE: Rgba = Rgba(0xFF, 0xFF, 0xFF, 0xFF);
+const INK: Rgba = Rgba(0x1C, 0x1C, 0x1E, 0xFF);
 const WM_UPDATE_STATUS: u32 = WM_APP + 50;
 
 static UPDATE_STATUS: Mutex<Option<(String, bool)>> = Mutex::new(None);
@@ -101,6 +102,8 @@ struct Win {
     drag: Option<(usize, RectF, f32)>,
     status: Option<(String, bool)>,
     update_status: Option<(String, bool)>,
+    /// Live search query filtering rows across all pages.
+    search: String,
     scale: f32,
     size: (f32, f32),
 }
@@ -152,7 +155,7 @@ fn create(dev: &RenderDevice) -> Result<()> {
         let hwnd = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP,
             CLASS,
-            w!("Cài đặt PixelPerch"),
+            w!("Cài đặt Vellun"),
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -255,6 +258,7 @@ impl Win {
             drag: None,
             status: None,
             update_status: None,
+            search: String::new(),
             scale,
             size: (0.0, 0.0),
         })
@@ -284,6 +288,30 @@ impl Win {
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 self.scroll -= delta / 120.0 * WHEEL_STEP;
                 self.redraw();
+            }
+            WM_CHAR => {
+                if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                    match ch {
+                        '\u{08}' => {
+                            self.search.pop();
+                            self.scroll = 0.0;
+                            self.redraw();
+                        }
+                        '\u{1b}' => {
+                            if !self.search.is_empty() {
+                                self.search.clear();
+                                self.scroll = 0.0;
+                                self.redraw();
+                            }
+                        }
+                        c if !c.is_control() && self.search.chars().count() < 48 => {
+                            self.search.push(c);
+                            self.scroll = 0.0;
+                            self.redraw();
+                        }
+                        _ => {}
+                    }
+                }
             }
             WM_CLOSE => unsafe {
                 let _ = DestroyWindow(self.hwnd);
@@ -333,8 +361,17 @@ impl Win {
     }
 
     fn redraw(&mut self) {
-        let accent = self.cfg.active_theme().accent;
-        let theme = Theme { text: WHITE, subtext: faint(0x9E), accent: Rgba(accent.0, accent.1, accent.2, 0xFF), ..Theme::default() };
+        let active_t = self.cfg.active_theme();
+        let light = crate::ui::painter::is_light_theme(&active_t);
+        unsafe {
+            let dark = BOOL(if light { 0 } else { 1 });
+            let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark as *const BOOL).cast(), size_of::<BOOL>() as u32);
+        }
+        let accent = active_t.accent;
+        let fg = if light { INK } else { WHITE };
+        let sub = if light { Rgba(0x1C, 0x1C, 0x1E, 0xA8) } else { faint(0x9E) };
+        let tint = if light { Rgba(0xF5, 0xF5, 0xF7, 0xF0) } else { Theme::default().tint };
+        let theme = Theme { text: fg, subtext: sub, accent: Rgba(accent.0, accent.1, accent.2, 0xFF), tint, ..Theme::default() };
         let (w, h) = self.size;
         let mut hits = Vec::new();
         let surface = self.surface.clone();
@@ -342,7 +379,9 @@ impl Win {
         self.clamp_scroll();
         let blur = crate::render::transparency_enabled();
         let res = draw_on(&surface, &dwrite, &self.text, &theme, self.scale, |p| {
-            if !blur {
+            if light && !blur {
+                p.round_rect(RectF { x: 0.0, y: 0.0, w, h }, 0.0, Rgba(0xF2, 0xF3, 0xF7, 0xFF));
+            } else if !blur {
                 aurora(p, w, h);
             }
             self.draw_sidebar(p, h, &mut hits);
@@ -356,26 +395,45 @@ impl Win {
 
     fn draw_sidebar(&self, p: &mut Painter, h: f32, hits: &mut Vec<(RectF, Hit)>) {
         let accent = p.theme.accent;
-        p.round_rect(RectF { x: 0.0, y: 0.0, w: SIDEBAR_W, h }, 0.0, faint(0x07));
+        let fg = p.theme.text;
+        let sub = p.theme.subtext;
+        let panel_bg = Rgba(fg.0, fg.1, fg.2, 0x07);
+        p.round_rect(RectF { x: 0.0, y: 0.0, w: SIDEBAR_W, h }, 0.0, panel_bg);
         // A tiny island as the logo.
         p.round_rect(RectF { x: 22.0, y: 30.0, w: 34.0, h: 13.0 }, 6.5, Rgba(0, 0, 0, 0xFF));
         p.circle(49.0, 36.5, 2.6, accent);
-        let title = TextStyle { size: 17.0, weight: 700, color: WHITE, ..TextStyle::default() };
-        p.text("PixelPerch", RectF { x: 66.0, y: 24.0, w: 150.0, h: 24.0 }, &title);
-        let sub = TextStyle { size: 11.5, color: faint(0x88), ..TextStyle::default() };
-        p.text("Cài đặt", RectF { x: 66.0, y: 45.0, w: 150.0, h: 16.0 }, &sub);
+        let title = TextStyle { size: 17.0, weight: 700, color: fg, ..TextStyle::default() };
+        p.text("Vellun", RectF { x: 66.0, y: 24.0, w: 156.0, h: 24.0 }, &title);
+        let sub_st = TextStyle { size: 11.5, color: sub, ..TextStyle::default() };
+        p.text("Cài đặt", RectF { x: 66.0, y: 45.0, w: 150.0, h: 16.0 }, &sub_st);
         for (i, page) in self.pages.iter().enumerate() {
             let r = RectF { x: 12.0, y: 84.0 + i as f32 * 40.0, w: SIDEBAR_W - 24.0, h: 36.0 };
-            let on = i == self.page;
+            let on = self.search.trim().is_empty() && i == self.page;
             if on {
-                p.round_rect(r, 9.0, faint(0x16));
+                p.round_rect(r, 9.0, Rgba(fg.0, fg.1, fg.2, 0x16));
                 p.round_rect(RectF { x: r.x, y: r.y + 10.0, w: 3.0, h: 16.0 }, 1.5, accent);
             }
-            p.icon(page.glyph, RectF { x: r.x + 10.0, w: 24.0, ..r }, 14.0, if on { WHITE } else { faint(0xB0) });
-            let st = TextStyle { size: 13.0, weight: if on { 600 } else { 400 }, color: if on { WHITE } else { faint(0xC8) }, ..TextStyle::default() };
+            p.icon(page.glyph, RectF { x: r.x + 10.0, w: 24.0, ..r }, 14.0, if on { fg } else { sub });
+            let st = TextStyle { size: 13.0, weight: if on { 600 } else { 400 }, color: if on { fg } else { sub }, ..TextStyle::default() };
             p.text(page.title, RectF { x: r.x + 42.0, w: r.w - 48.0, ..r }, &st);
             hits.push((r, Hit::Nav(i)));
         }
+    }
+
+    fn visible_rows(&self) -> Vec<(usize, &Row)> {
+        let q = self.search.trim().to_lowercase();
+        if q.is_empty() {
+            return self.pages[self.page].rows.iter().enumerate().collect();
+        }
+        let mut out = Vec::new();
+        for page in &self.pages {
+            for (i, row) in page.rows.iter().enumerate() {
+                if row.label.to_lowercase().contains(&q) || row.desc.to_lowercase().contains(&q) || page.title.to_lowercase().contains(&q) {
+                    out.push((i, row));
+                }
+            }
+        }
+        out
     }
 
     fn row_height(&self, r: &Row) -> f32 {
@@ -384,28 +442,43 @@ impl Win {
 
     /// Keeps the page's scroll within its content.
     fn clamp_scroll(&mut self) {
-        let page = &self.pages[self.page];
-        let preview = if page.title == "Giao diện" { 130.0 } else { 0.0 };
-        let total: f32 = page.rows.iter().map(|r| self.row_height(r) + ROW_GAP).sum::<f32>() + preview;
+        let searching = !self.search.trim().is_empty();
+        let preview = if !searching && self.pages[self.page].title == "Giao diện" { 130.0 } else { 0.0 };
+        let total: f32 = self.visible_rows().iter().map(|(_, r)| self.row_height(r) + ROW_GAP).sum::<f32>() + preview;
         let view_h = self.size.1 - TOP;
         self.scroll = self.scroll.clamp(0.0, (total - view_h + 20.0).max(0.0));
     }
 
     fn draw_page(&self, p: &mut Painter, area: RectF, hits: &mut Vec<(RectF, Hit)>) {
-        let page = &self.pages[self.page];
-        let title = TextStyle { size: 26.0, weight: 700, color: WHITE, ..TextStyle::default() };
-        p.text(page.title, RectF { x: area.x + PAD, y: 22.0, w: area.w - 2.0 * PAD, h: 36.0 }, &title);
+        let fg = p.theme.text;
+        let sub = p.theme.subtext;
+        let searching = !self.search.trim().is_empty();
+        let heading = if searching { "Kết quả tìm kiếm" } else { self.pages[self.page].title };
+        let title = TextStyle { size: 26.0, weight: 700, color: fg, ..TextStyle::default() };
+        let sb_w = 210.0;
+        p.text(heading, RectF { x: area.x + PAD, y: 22.0, w: (area.w - 2.0 * PAD - sb_w - 16.0).max(80.0), h: 36.0 }, &title);
+        let search_r = RectF { x: area.x + area.w - PAD - sb_w, y: 26.0, w: sb_w, h: 30.0 };
+        p.round_rect(search_r, 15.0, Rgba(fg.0, fg.1, fg.2, 0x10));
+        p.icon('\u{E721}', RectF { x: search_r.x + 8.0, y: search_r.y, w: 20.0, h: search_r.h }, 12.0, sub);
+        let s_txt = if self.search.is_empty() { "Gõ để tìm cài đặt…" } else { self.search.as_str() };
+        let s_col = if self.search.is_empty() { sub } else { fg };
+        p.text(s_txt, RectF { x: search_r.x + 30.0, y: search_r.y, w: search_r.w - 40.0, h: search_r.h }, &TextStyle { size: 12.0, color: s_col, ..TextStyle::default() });
         let view = RectF { x: area.x, y: TOP, w: area.w, h: area.h - TOP };
         let x = area.x + PAD;
         let w = area.w - 2.0 * PAD;
-        let preview = page.title == "Giao diện";
+        let preview = !searching && self.pages[self.page].title == "Giao diện";
+        let rows = self.visible_rows();
+        let total: f32 = rows.iter().map(|(_, r)| self.row_height(r) + ROW_GAP).sum::<f32>() + if preview { 130.0 } else { 0.0 };
         p.push_clip(view);
         let mut y = TOP - self.scroll;
         if preview {
             self.draw_preview(p, RectF { x, y, w, h: 122.0 });
             y += 130.0;
         }
-        for (i, row) in page.rows.iter().enumerate() {
+        if rows.is_empty() {
+            p.text("Không tìm thấy mục cài đặt phù hợp", RectF { x, y: TOP + 24.0, w, h: 24.0 }, &TextStyle { size: 13.0, color: sub, align: Align::Center, ..TextStyle::default() });
+        }
+        for (i, row) in rows {
             let r = RectF { x, y, w, h: self.row_height(row) };
             if r.y + r.h > view.y && r.y < view.y + view.h {
                 self.draw_row(p, r, i, row, hits);
@@ -413,6 +486,7 @@ impl Win {
             y += r.h + ROW_GAP;
         }
         p.pop_clip();
+        p.v_scrollbar(RectF { x: area.x + area.w - 8.0, y: view.y, w: 4.0, h: view.h - 6.0 }, self.scroll, total + 20.0);
         hits.retain(|(r, h)| matches!(h, Hit::Nav(_)) || (r.y + r.h > view.y && r.y < view.y + view.h));
     }
 
@@ -435,13 +509,15 @@ impl Win {
     }
 
     fn draw_row(&self, p: &mut Painter, r: RectF, i: usize, row: &Row, hits: &mut Vec<(RectF, Hit)>) {
-        p.round_rect(r, 12.0, faint(0x0C));
-        let label = TextStyle { size: 13.5, weight: 600, color: WHITE, ..TextStyle::default() };
+        let fg = p.theme.text;
+        let sub = p.theme.subtext;
+        p.round_rect(r, 12.0, Rgba(fg.0, fg.1, fg.2, 0x0C));
+        let label = TextStyle { size: 13.5, weight: 600, color: fg, ..TextStyle::default() };
         let has_desc = !row.desc.is_empty();
         let ly = if has_desc { r.y + 12.0 } else { r.y + (TOP_ROW_H - 20.0) / 2.0 };
         p.text(row.label, RectF { x: r.x + 18.0, y: ly, w: r.w * 0.55, h: 20.0 }, &label);
         if has_desc {
-            let d = TextStyle { size: 11.5, color: faint(0x96), ..TextStyle::default() };
+            let d = TextStyle { size: 11.5, color: sub, ..TextStyle::default() };
             p.text(row.desc, RectF { x: r.x + 18.0, y: r.y + 33.0, w: r.w * 0.55, h: 18.0 }, &d);
         }
         let cy = r.y + if has_desc { 32.0 } else { TOP_ROW_H / 2.0 };
@@ -461,14 +537,14 @@ impl Win {
                 let cur = get(&self.cfg);
                 let mut x = right - options.iter().map(|(_, l)| seg_w(l)).sum::<f32>() - 6.0;
                 let bg = RectF { x: x - 3.0, y: cy - 16.0, w: right - x + 3.0, h: 32.0 };
-                p.round_rect(bg, 16.0, faint(0x10));
+                p.round_rect(bg, 16.0, Rgba(fg.0, fg.1, fg.2, 0x10));
                 for (v, l) in options.iter() {
                     let s = RectF { x, y: cy - 13.0, w: seg_w(l), h: 26.0 };
                     let on = *v == cur;
                     if on {
-                        p.round_rect(s, 13.0, faint(0x2A));
+                        p.round_rect(s, 13.0, Rgba(fg.0, fg.1, fg.2, 0x2A));
                     }
-                    let st = TextStyle { size: 12.0, weight: if on { 600 } else { 400 }, color: if on { WHITE } else { faint(0xA8) }, align: Align::Center, ..TextStyle::default() };
+                    let st = TextStyle { size: 12.0, weight: if on { 600 } else { 400 }, color: if on { fg } else { sub }, align: Align::Center, ..TextStyle::default() };
                     p.text(l, s, &st);
                     hits.push((s, Hit::Choice(table, key, v)));
                     x += s.w;
@@ -540,6 +616,7 @@ impl Win {
         match hit {
             Hit::Nav(i) => {
                 self.page = i;
+                self.search.clear();
                 self.scroll = 0.0;
                 self.status = None;
             }
@@ -569,10 +646,10 @@ impl Win {
             }
             Hit::ImportConfig => {
                 if let Some(path) = pick_open_toml(self.hwnd) {
-                    self.status = Some(match super::edit::import_config(&path) {
-                        Ok(cfg) => {
+                    self.status = Some(match super::edit::import_config_report(&path) {
+                        Ok((cfg, msg)) => {
                             self.cfg = cfg;
-                            ("Đã áp dụng cài đặt mới".into(), false)
+                            (msg, false)
                         }
                         Err(e) => (format!("Tệp không hợp lệ: {e}"), true),
                     });
@@ -589,7 +666,7 @@ impl Win {
                     }
                 });
             }
-            Hit::Project => shell_open("https://github.com/viettrieukhanh/DynamicSmooth"),
+            Hit::Project => shell_open("https://github.com/viettrieukhanh/Vellun"),
             Hit::Slider(i, track) => {
                 unsafe {
                     SetCapture(self.hwnd);
@@ -719,7 +796,7 @@ fn pick_save_toml(owner: HWND) -> Option<PathBuf> {
         ];
         dialog.SetFileTypes(&filters).ok()?;
         dialog.SetDefaultExtension(w!("toml")).ok()?;
-        dialog.SetFileName(w!("DynamicSmooth-config.toml")).ok()?;
+        dialog.SetFileName(w!("Vellun-config.toml")).ok()?;
         dialog.SetTitle(w!("Xuất cài đặt")).ok()?;
         dialog.Show(Some(owner)).ok()?;
         let item = dialog.GetResult().ok()?;
@@ -769,7 +846,7 @@ fn button(p: &mut Painter, x: f32, y: f32, label: &str) -> RectF {
 
 fn draw_about(p: &mut Painter, r: RectF, hits: &mut Vec<(RectF, Hit)>, status: Option<&(String, bool)>) {
     let st = TextStyle { size: 12.0, color: faint(0xD8), ..TextStyle::default() };
-    let line = format!("DynamicSmooth · Phiên bản {}", env!("CARGO_PKG_VERSION"));
+    let line = format!("Vellun · Phiên bản {}  (từ PixelPerch & Smooth)", env!("CARGO_PKG_VERSION"));
     p.text(&line, RectF { x: r.x + 18.0, y: r.y + 40.0, w: r.w - 36.0, h: 18.0 }, &st);
     draw_buttons(p, r.x + 18.0, r.y + 68.0, [("Cập nhật", Hit::Update), ("Trang dự án", Hit::Project)], hits);
     if let Some((msg, is_err)) = status {

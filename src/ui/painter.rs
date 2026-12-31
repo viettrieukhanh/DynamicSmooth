@@ -187,17 +187,46 @@ impl Painter<'_> {
         unsafe { self.ctx.DrawRoundedRectangle(&rr, &self.brush, width, None) }
     }
 
-    /// Unified translucent card with a delicate 1px specular border.
+    /// Strokes a rounded rectangle with a subtle diagonal Fresnel Liquid Glass sheen.
+    pub fn stroke_round_rect_fresnel(&mut self, r: RectF, radius: f32, width: f32, strength: f32) {
+        let light = is_light_theme(self.theme);
+        let scale_a = |base: u8| ((f32::from(base) * strength).round().clamp(0.0, 255.0)) as u8;
+        let (c0, c1, c2) = if light {
+            (Rgba(0xFF, 0xFF, 0xFF, scale_a(0xA8)), Rgba(0x00, 0x00, 0x00, scale_a(0x10)), Rgba(0xFF, 0xFF, 0xFF, scale_a(0x70)))
+        } else {
+            (Rgba(0xFF, 0xFF, 0xFF, scale_a(0x46)), Rgba(0xFF, 0xFF, 0xFF, scale_a(0x0E)), Rgba(0xFF, 0xFF, 0xFF, scale_a(0x32)))
+        };
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: d2d_color(c0) },
+            D2D1_GRADIENT_STOP { position: 0.5, color: d2d_color(c1) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: d2d_color(c2) },
+        ];
+        unsafe {
+            let Ok(coll) = ID2D1RenderTarget::CreateGradientStopCollection(&self.ctx, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else {
+                return self.stroke_round_rect(r, radius, width, c0);
+            };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 { x: r.x, y: r.y },
+                endPoint: Vector2 { x: r.x + r.w, y: r.y + r.h },
+            };
+            let Ok(grad) = self.ctx.CreateLinearGradientBrush(&props, None, &coll) else {
+                return self.stroke_round_rect(r, radius, width, c0);
+            };
+            let rr = D2D1_ROUNDED_RECT { rect: d2d_rect(r), radiusX: radius, radiusY: radius };
+            self.ctx.DrawRoundedRectangle(&rr, &grad, width, None);
+        }
+    }
+
+    /// Unified translucent Liquid Glass card with a diagonal specular border.
     pub fn glass_card(&mut self, r: RectF, radius: f32) {
         let light = is_light_theme(self.theme);
         let fill = if light {
-            Rgba(0xFF, 0xFF, 0xFF, 0x50)
+            Rgba(0xFF, 0xFF, 0xFF, 0x48)
         } else {
-            Rgba(self.theme.text.0, self.theme.text.1, self.theme.text.2, 0x0D)
+            Rgba(self.theme.text.0, self.theme.text.1, self.theme.text.2, 0x0B)
         };
-        let border = if light { Rgba(0x00, 0x00, 0x00, 0x12) } else { Rgba(0xFF, 0xFF, 0xFF, 0x12) };
         self.round_rect(r, radius, fill);
-        self.stroke_round_rect(r.inset(0.5), (radius - 0.5).max(0.0), 1.0, border);
+        self.stroke_round_rect_fresnel(r.inset(0.5), (radius - 0.5).max(0.0), 1.0, 0.75);
     }
 
     /// Clips drawing to `r` until `pop_clip`.
@@ -258,6 +287,63 @@ impl Painter<'_> {
     pub fn icon(&mut self, glyph: char, r: RectF, size: f32, c: Rgba) {
         let mut buf = [0u8; 4];
         self.draw_string(glyph.encode_utf8(&mut buf), r, size, 400, Family::Icon, Align::Center, true, c);
+    }
+
+    /// Draws a crisp 4-point AI sparkle starburst (plus tiny companion star) centred at `(cx, cy)`.
+    pub fn ai_sparkle(&mut self, cx: f32, cy: f32, r: f32, c: Rgba) {
+        let k = r * 0.27;
+        let main = [
+            Vector2 { x: cx, y: cy - r },
+            Vector2 { x: cx + k * 0.85, y: cy - k * 0.85 },
+            Vector2 { x: cx + r, y: cy },
+            Vector2 { x: cx + k * 0.85, y: cy + k * 0.85 },
+            Vector2 { x: cx, y: cy + r },
+            Vector2 { x: cx - k * 0.85, y: cy + k * 0.85 },
+            Vector2 { x: cx - r, y: cy },
+            Vector2 { x: cx - k * 0.85, y: cy - k * 0.85 },
+        ];
+        self.fill_polygon(&main, c);
+        if r >= 5.0 {
+            let sr = r * 0.34;
+            let sk = sr * 0.32;
+            let sx = cx + r * 0.68;
+            let sy = cy - r * 0.62;
+            let sub = [
+                Vector2 { x: sx, y: sy - sr },
+                Vector2 { x: sx + sk, y: sy - sk },
+                Vector2 { x: sx + sr, y: sy },
+                Vector2 { x: sx + sk, y: sy + sk },
+                Vector2 { x: sx, y: sy + sr },
+                Vector2 { x: sx - sk, y: sy + sk },
+                Vector2 { x: sx - sr, y: sy },
+                Vector2 { x: sx - sk, y: sy - sk },
+            ];
+            self.fill_polygon(&sub, c);
+        }
+    }
+
+    /// Draws a sleek vertical scrollbar pill along the right edge of `track` when `content > track.h`.
+    pub fn v_scrollbar(&mut self, track: RectF, offset: f32, content: f32) {
+        if content <= track.h + 1.0 || track.h < 24.0 {
+            return;
+        }
+        let thumb_h = (track.h * (track.h / content)).clamp(20.0, track.h);
+        let max_off = (content - track.h).max(1.0);
+        let y = track.y + (offset / max_off).clamp(0.0, 1.0) * (track.h - thumb_h);
+        let c = Rgba(self.theme.text.0, self.theme.text.1, self.theme.text.2, 0x3A);
+        self.round_rect(RectF { x: track.x + track.w - 3.0, y, w: 3.0, h: thumb_h }, 1.5, c);
+    }
+
+    /// Draws a sleek horizontal scrollbar pill along the bottom edge of `track` when `content > track.w`.
+    pub fn h_scrollbar(&mut self, track: RectF, offset: f32, content: f32) {
+        if content <= track.w + 1.0 || track.w < 24.0 {
+            return;
+        }
+        let thumb_w = (track.w * (track.w / content)).clamp(24.0, track.w);
+        let max_off = (content - track.w).max(1.0);
+        let x = track.x + (offset / max_off).clamp(0.0, 1.0) * (track.w - thumb_w);
+        let c = Rgba(self.theme.text.0, self.theme.text.1, self.theme.text.2, 0x3A);
+        self.round_rect(RectF { x, y: track.y + track.h - 2.5, w: thumb_w, h: 3.0 }, 1.5, c);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -408,6 +494,32 @@ impl Painter<'_> {
                 .ok()?;
             let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: from, endPoint: to };
             self.ctx.CreateLinearGradientBrush(&props, None, &stops).ok()
+        }
+    }
+
+    /// A soft round glow clipped cleanly to rounded rectangle `r` (no square corner bleed).
+    pub fn glow_in_round_rect(&mut self, r: RectF, corner: f32, cx: f32, cy: f32, radius: f32, c: Rgba) {
+        let stop = |position: f32, a: u8| D2D1_GRADIENT_STOP { position, color: d2d_color(Rgba(c.0, c.1, c.2, a)) };
+        let rt: &ID2D1RenderTarget = &self.ctx;
+        unsafe {
+            let Ok(stops) = rt.CreateGradientStopCollection(
+                &[stop(0.0, c.3), stop(0.55, c.3 / 3), stop(1.0, 0)],
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) else {
+                return;
+            };
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: Vector2 { x: cx, y: cy },
+                gradientOriginOffset: Vector2 { x: 0.0, y: 0.0 },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            if let Ok(b) = self.ctx.CreateRadialGradientBrush(&props, None, &stops) {
+                let rad = corner.min(r.w * 0.5).min(r.h * 0.5).max(0.0);
+                let rr = D2D1_ROUNDED_RECT { rect: d2d_rect(r), radiusX: rad, radiusY: rad };
+                self.ctx.FillRoundedRectangle(&rr, &b);
+            }
         }
     }
 
@@ -597,7 +709,7 @@ pub mod shot {
         clear(name, w as u32, 260, |p| {
             let mut hits = Vec::new();
             let full = RectF { x: 0.0, y: 0.0, w, h: 260.0 };
-            let area = crate::ui::tabs::draw_tabs(p, full, &order, id, &mut hits);
+            let area = crate::ui::tabs::draw_tabs(p, full, &order, id, None, &mut hits);
             f(p, area, &mut hits);
         });
     }

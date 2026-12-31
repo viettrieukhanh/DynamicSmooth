@@ -47,6 +47,8 @@ pub enum ToolAction {
     Area,
     Screen,
     OpenShot(usize),
+    /// Run local Windows OCR on the latest screenshot and copy its text.
+    OcrShot(usize),
     /// The folder the screenshots are in.
     Folder,
     /// Pick files to convert.
@@ -82,6 +84,10 @@ pub struct ToolsPanel {
     engine: Option<Engine>,
     /// Why the last try didn't work.
     trouble: Option<String>,
+    /// True while Windows OCR is running on a screenshot.
+    ocr_busy: bool,
+    /// Inline status shown right inside the Screenshots card (never dropped by popups).
+    ocr_status: Option<(String, bool)>,
     jobs: u64,
     popups: Vec<PopupKind>,
 }
@@ -197,8 +203,18 @@ impl ToolsPanel {
         let theme = p.theme.clone();
         head(p, r, "Chụp màn hình");
         let inner = r.inset(PAD);
-        let st = TextStyle { size: 11.0, color: theme.subtext, align: Align::Right, ..TextStyle::default() };
-        p.text(&self.key, RectF { h: HEAD, w: inner.w - 28.0, ..inner }, &st);
+        let st_color = match &self.ocr_status {
+            Some((_, true)) => Rgba(0xFF, 0x45, 0x3A, 0xFF),
+            Some((_, false)) => theme.accent,
+            None => theme.subtext,
+        };
+        let status_text = match (self.ocr_busy, &self.ocr_status) {
+            (true, _) => "Đang đọc chữ…",
+            (false, Some((msg, _))) => msg.as_str(),
+            (false, None) => self.key.as_str(),
+        };
+        let st = TextStyle { size: 11.0, weight: if self.ocr_busy || self.ocr_status.is_some() { 600 } else { 400 }, color: st_color, align: Align::Right, ..TextStyle::default() };
+        p.text(status_text, RectF { x: inner.x + 102.0, y: inner.y, w: (inner.w - 130.0).max(0.0), h: HEAD }, &st);
         corner(p, r, GLYPH_FOLDER, 13.0, ToolAction::Folder, hits);
         let y = inner.y + HEAD + 8.0;
         let w = (inner.w - GAP) / 2.0;
@@ -216,6 +232,12 @@ impl ToolsPanel {
             p.round_rect(cell, 8.0, faint(theme.text, TILE_ALPHA));
             p.image(bmp, fitted(*size, cell.inset(3.0)), 5.0);
             hits.push(HitRegion { rect: cell, action: Action::Tool(ToolAction::OpenShot(i)), drag: false });
+            let ocr_label = if self.ocr_busy && i == 0 { "…" } else { "OCR" };
+            let ob = RectF { x: cell.x + cell.w - 38.0, y: cell.y + cell.h - 22.0, w: 34.0, h: 18.0 };
+            p.round_rect(ob, 9.0, Rgba(0x10, 0x10, 0x14, 0xCC));
+            let ost = TextStyle { size: 9.5, weight: 700, color: theme.accent, align: Align::Center, ..TextStyle::default() };
+            p.text(ocr_label, ob, &ost);
+            hits.push(HitRegion { rect: ob, action: Action::Tool(ToolAction::OcrShot(i)), drag: false });
         }
     }
 
@@ -334,6 +356,7 @@ impl Panel for ToolsPanel {
 
     fn on_close(&mut self, _ctx: &mut Ctx) {
         self.trouble = None;
+        self.ocr_status = None;
         self.shots.clear();
     }
 
@@ -350,6 +373,15 @@ impl Panel for ToolsPanel {
             ToolAction::OpenShot(i) => {
                 if let Some((file, ..)) = self.shots.get(*i) {
                     system::open(&file.to_string_lossy());
+                }
+            }
+            ToolAction::OcrShot(i) => {
+                if !self.ocr_busy
+                    && let Some((file, ..)) = self.shots.get(*i)
+                {
+                    self.ocr_busy = true;
+                    self.ocr_status = Some(("Đang đọc chữ…".into(), false));
+                    super::ocr::run(file.clone(), ctx.tx.clone());
                 }
             }
             ToolAction::Folder => {
@@ -396,6 +428,23 @@ impl Panel for ToolsPanel {
                     capture::look(ctx.tx.clone());
                 }
                 false
+            }
+            News::Ocr(res) => {
+                self.ocr_busy = false;
+                match res {
+                    Ok(text) if !text.is_empty() => {
+                        match crate::clipboard::watch::write(ctx.hwnd, crate::clipboard::watch::Payload::Text(text)) {
+                            Ok(()) => self.ocr_status = Some((format!("Đã chép {} dòng", text.lines().count()), false)),
+                            Err(_) => self.ocr_status = Some(("Không ghi được clipboard".into(), true)),
+                        }
+                    }
+                    Ok(_) => self.ocr_status = Some(("Không thấy chữ".into(), true)),
+                    Err(e) => {
+                        log::debug(&format!("ocr failed: {e}"));
+                        self.ocr_status = Some(("Lỗi OCR".into(), true));
+                    }
+                }
+                true
             }
             News::Shots(list) => {
                 let load = |t: &capture::Thumb| upload_pbgra(ctx.dev, t.size.0, t.size.1, &t.px).ok().map(|b| (t.file.clone(), b, t.size));

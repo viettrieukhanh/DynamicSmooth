@@ -56,14 +56,15 @@ pub(super) fn motion_style() -> crate::config::MotionStyle {
 }
 use std::collections::{HashMap, VecDeque};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Power::{HPOWERNOTIFY, RegisterPowerSettingNotification, UnregisterPowerSettingNotification};
 use windows::Win32::System::SystemServices::{GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING, MK_LBUTTON};
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_LWIN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_LWIN, VK_SHIFT};
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    DEVICE_NOTIFY_WINDOW_HANDLE, HSHELL_GETMINRECT, HWND_BROADCAST, KillTimer, PBT_POWERSETTINGCHANGE, PostMessageW, RegisterWindowMessageW, SPI_SETWORKAREA, SetTimer, WM_CLOSE, WM_SETTINGCHANGE, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_CAPTURECHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
+    DEVICE_NOTIFY_WINDOW_HANDLE, GetWindowThreadProcessId, HSHELL_GETMINRECT, HWND_BROADCAST, KillTimer, PBT_POWERSETTINGCHANGE, PostMessageW, RegisterWindowMessageW, SPI_SETWORKAREA, SetTimer, WM_CLOSE, WM_SETTINGCHANGE, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_CAPTURECHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
 };
 
 use windows::core::w;
@@ -249,6 +250,8 @@ struct Host {
     hopping: HashMap<String, std::time::Instant>,
     /// Cached AI quota rings `(short_group_label, min_pct, color)` for the Dock's circular pill.
     ai_rings: Vec<(String, u8, crate::config::Rgba)>,
+    /// Lowercase exe stems currently muted or at 0% volume.
+    muted_stems: std::collections::HashSet<String>,
 }
 
 /// Runs `f` on the host unless it is already running; `None` when busy.
@@ -452,6 +455,7 @@ impl Host {
             number_keys: None,
             hopping: HashMap::new(),
             ai_rings: load_ai_rings(),
+            muted_stems: crate::controls::audio::Audio::new().ok().map(|a| a.muted_exe_stems()).unwrap_or_default(),
         };
         if mode == Mode::Real {
             // The watchdog first: from the moment Windows' bar is hidden,
@@ -805,17 +809,28 @@ impl Host {
     }
 
     /// Feeds the pins to the task list. The first time, they're imported
-    /// from Windows' own taskbar and saved to the config.
+    /// from Windows' own taskbar and saved to the config only if non-empty
+    /// (so a fresh install retries if Explorer wasn't ready). Missing or
+    /// uninstalled entries are dropped in memory so the dock never shows blanks.
     fn load_pins(&mut self) {
         let entries = match &self.cfg.pinned {
-            Some(list) => list.clone(),
+            Some(list) => {
+                let valid: Vec<String> = list.iter().filter(|e| icons::opens(e)).cloned().collect();
+                if valid.len() != list.len() {
+                    log::debug(&format!("taskbar: hid {} missing pin(s)", list.len() - valid.len()));
+                }
+                self.cfg.pinned = Some(valid.clone());
+                valid
+            }
             None => {
                 let list = pins::import_windows_pins();
                 log::debug(&format!("taskbar: imported {} pins from Windows", list.len()));
-                if let Err(e) = crate::settings::edit::save_key("taskbar", "pinned", &crate::settings::edit::toml_array(&list)) {
-                    log::debug(&format!("taskbar: {e}"));
+                if !list.is_empty() {
+                    if let Err(e) = crate::settings::edit::save_key("taskbar", "pinned", &crate::settings::edit::toml_array(&list)) {
+                        log::debug(&format!("taskbar: {e}"));
+                    }
+                    self.cfg.pinned = Some(list.clone());
                 }
-                self.cfg.pinned = Some(list.clone());
                 list
             }
         };
@@ -1102,6 +1117,18 @@ impl Host {
                     _ => self.dock_menu(i, x, y),
                 }
             }
+            WM_MOUSEWHEEL => {
+                let mut pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+                unsafe {
+                    let _ = ScreenToClient(self.bars[i].hwnd, &mut pt);
+                }
+                if let Some(BarHit::Task(g)) = self.bars[i].hit(pt.x, pt.y) {
+                    let delta = ((wp.0 >> 16) as u16 as i16) as i32;
+                    let fine = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 };
+                    let step = if fine { 0.01 } else { 0.05 } * (delta as f32 / 120.0);
+                    self.scroll_app_volume(i, g, step);
+                }
+            }
             WM_TIMER if wp.0 == TIMER_CLOCK => self.tick(),
             WM_TIMER if wp.0 == TIMER_FADE => self.drop_faded(),
             WM_APP_ANIM_DONE => self.on_anim_done(hwnd.0 as isize),
@@ -1141,6 +1168,69 @@ impl Host {
 
 fn mic_muted() -> Option<bool> {
     crate::controls::audio::Audio::new().ok()?.mic_muted()
+}
+
+impl Host {
+    /// Adjusts an active app group's Core Audio session volume when scrolling its
+    /// Dock icon and shows the updated level pill on the top Dynamic Island.
+    fn scroll_app_volume(&mut self, i: usize, g: usize, step: f32) {
+        let Some(group) = self.bar_groups(i).get(g).cloned() else { return };
+        if group.windows.is_empty() || step.abs() < f32::EPSILON {
+            return;
+        }
+        let pids: Vec<u32> = group
+            .windows
+            .iter()
+            .filter_map(|w| {
+                let mut pid = 0u32;
+                unsafe {
+                    GetWindowThreadProcessId(HWND(*w as *mut _), Some(&mut pid));
+                }
+                (pid != 0).then_some(pid)
+            })
+            .collect();
+        let stem = pids
+            .iter()
+            .find_map(|&pid| crate::controls::system::exe_path(pid))
+            .and_then(|p| std::path::Path::new(&p).file_stem().and_then(|s| s.to_str()).map(String::from))
+            .unwrap_or_default();
+        let Ok(audio) = crate::controls::audio::Audio::new() else { return };
+        if let Some((name, next)) = audio.step_app_volume(&pids, &stem, step) {
+            self.close_peek();
+            let after = next <= 0.001;
+            self.tx.send(AppEvent::AppVolume { app: name, level: next, muted: after });
+            let stem_lc = stem.to_ascii_lowercase();
+            let before = self.muted_stems.contains(&stem_lc);
+            if !stem_lc.is_empty() && before != after {
+                if after {
+                    self.muted_stems.insert(stem_lc);
+                } else {
+                    self.muted_stems.remove(&stem_lc);
+                }
+                self.redraw_all();
+            }
+        }
+    }
+
+    pub(super) fn is_group_muted(&self, g: &tasks::Group) -> bool {
+        if self.muted_stems.is_empty() {
+            return false;
+        }
+        let stem = g.key.rsplit(['\\', '/', '!']).next().unwrap_or(&g.key);
+        let stem = stem.strip_suffix(".exe").or_else(|| stem.strip_suffix(".EXE")).unwrap_or(stem);
+        if self.muted_stems.contains(&stem.to_ascii_lowercase()) {
+            return true;
+        }
+        g.windows.iter().any(|&w| {
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(HWND(w as *mut _), Some(&mut pid));
+            }
+            crate::controls::system::exe_path(pid)
+                .and_then(|p| std::path::Path::new(&p).file_stem().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()))
+                .is_some_and(|s| self.muted_stems.contains(&s))
+        })
+    }
 }
 
 fn click(h: BarHit, tx: &EventSender) {
@@ -1184,11 +1274,13 @@ fn load_ai_rings() -> Vec<(String, u8, crate::config::Rgba)> {
     let Some(q) = crate::agent::load_store().quota else {
         return Vec::new();
     };
-    q.groups
+    let mut groups = q.groups;
+    groups.sort_by(|a, b| crate::agent::quota_sort_key(b).cmp(&crate::agent::quota_sort_key(a)));
+    groups
         .iter()
         .take(2)
         .filter_map(|g| {
-            let pct = g.buckets.iter().map(|b| b.pct).min()?;
+            let pct = crate::agent::group_five_hour_pct(g);
             let col = if pct <= 10 {
                 crate::config::Rgba(0xF8, 0x71, 0x71, 0xFF)
             } else if pct <= 25 {

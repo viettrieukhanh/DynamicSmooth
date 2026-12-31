@@ -29,8 +29,10 @@ jobs:
         run: |
           $tag = $env:GITHUB_REF_NAME
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item -Force target\release\pixelperch.exe dist\DynamicSmooth-Setup.exe
-          Compress-Archive -Force -Path dist\DynamicSmooth-Setup.exe -DestinationPath "dist\DynamicSmooth-$tag-Setup.zip"
+          Copy-Item -Force target\release\pixelperch.exe dist\Vellun-Setup.exe
+          $hash = (Get-FileHash -Algorithm SHA256 dist\Vellun-Setup.exe).Hash.ToLower()
+          Set-Content -NoNewline -Path dist\Vellun-Setup.exe.sha256 -Value "$hash  Vellun-Setup.exe"
+          Compress-Archive -Force -Path dist\Vellun-Setup.exe -DestinationPath "dist\Vellun-$tag-Setup.zip"
 
       - name: Publish GitHub Release
         shell: pwsh
@@ -39,7 +41,8 @@ jobs:
         run: |
           $tag = $env:GITHUB_REF_NAME
           gh release create $tag `
-            dist\DynamicSmooth-Setup.exe `
-            "dist\DynamicSmooth-$tag-Setup.zip" `
-            --title "DynamicSmooth $tag" `
+            dist\Vellun-Setup.exe `
+            dist\Vellun-Setup.exe.sha256 `
+            "dist\Vellun-$tag-Setup.zip" `
+            --title "Vellun $tag" `
             --generate-notes

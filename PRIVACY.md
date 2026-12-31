@@ -1,59 +1,27 @@
 # Privacy
 
-Last changed: 9 December 2026. This is for PixelPerch from the Microsoft Store
-and from GitHub.
+Last changed: 31 December 2026. This document applies to **Vellun** (built on **PixelPerch** & **Smooth**).
 
-**In short:** PixelPerch has no account, no advertising and no tracking. Its
-maker, Rover1218, receives nothing about you. What the app keeps stays on your
-PC.
+**In short:** Vellun has no account, no advertising and no telemetry. Everything it stores stays inside its local `data\` folder on your PC.
 
 ## What the app uses on your PC
 
 | What | What for | Kept |
 |---|---|---|
-| What you copy | the clipboard history | at most 200 items unless you choose another number, until you delete them |
-| Your notifications, if Windows gives it access | to show them in the island | not saved |
-| Which app is in front and which run behind it | screen time: names of apps and minutes | at most 14 days |
-| Wi-Fi networks nearby, when you open their list | to show and join them. Windows counts this as your location and asks you first | not saved |
-| What plays on your PC | the music tab | not saved |
-| Notes and reminders you write | to show them and remind you | until you delete them; reminders until a week after their time |
-| Files you put on the shelf | to drag them out again | only where they are, not the files |
-| Screenshots you take | to show and use them | until you delete them |
-
-All of it is in the app's own data folder on your PC, and so are your settings,
-with the place you typed for the weather.
-
-In the copy from the Microsoft Store, text that is kept (clipboard, notes,
-reminders, screen time, the shelf and Search) is encrypted for your Windows
-account. Copies from password managers are left out unless you switch them on.
-In the copy from GitHub, copies from password managers are encrypted, and you
-can leave them out. Pictures and settings are ordinary files in both.
+| Clipboard history | Bảng nhớ tạm (`Win+V`) | Up to 200 items by default (configurable), until deleted; private copies are encrypted with Windows DPAPI |
+| Windows notifications | Thông báo & OTP 1-click | Kept in memory only (avatar thumbnails cached by Windows in `wpndatabase.db`) |
+| Media playback | Nhạc | Not saved |
+| Notes | Ghi chú | Saved locally in `data\` until deleted |
+| File shelf | Kệ tệp | Only file paths are stored; files are never copied or deleted |
+| Screenshots & OCR | Công cụ | Saved in `data\screenshots` until deleted; OCR runs locally through `Windows.Media.Ocr` |
+| AI agent hooks | Agent | Lifecycle hook events written locally by `agy` to `data\agent.json` |
+| Wi-Fi list | Điều khiển nhanh | Read only when opened (Windows treats this as location access); not saved |
 
 ## What goes online
 
 | Service | When | What it gets |
 |---|---|---|
-| (None) | — | — |
+| GitHub Releases API (`api.github.com` / `github.com`) | Only when you click **Check for updates** | Release version query & download; exe integrity is verified against SHA-256 (`digest` or `.sha256` asset) |
+| `agy usage --json` | Background when Agent tab / Dock AI ring is active (only if `agy` is installed) | Handled directly by your installed Antigravity CLI |
 
-As with any website, these services see your internet address, and their own
-privacy rules apply. Nothing is sold or given to anyone else.
-
-Microsoft runs the Store and has
-[its own privacy statement](https://privacy.microsoft.com/privacystatement). It
-shows the maker of an app totals, such as how often it was installed or crashed,
-but not who you are.
-
-## What you can do
-
-- Switch off any tab in **Settings, Tabs**. Screen time and notifications stop
-  with theirs; the clipboard history has its own switch in Settings.
-- Take back the access to notifications in Windows' Settings, under Privacy &
-  security, Notifications.
-- Delete single entries or everything in each tab, or delete the data folder.
-- Uninstalling the copy from the Store deletes its data, screenshots too: copy
-  the ones you want to keep first. The one from GitHub asks whether to.
-
-## Questions
-
-[Open an issue](https://github.com/Rover1218/PixelPerch/issues). Don't put
-anything private in it: everyone can read it.
+No cookies are stored, nothing is sold, and no third-party analytics run inside Vellun.

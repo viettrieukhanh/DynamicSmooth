@@ -34,6 +34,7 @@ const GLYPH_MUTE: char = '\u{E7ED}';
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NotifAction {
     Open(u32),
+    OpenUrl(u32),
     CopyOtp(u32),
     Dismiss(u32),
     DismissAll,
@@ -106,6 +107,36 @@ pub struct NotifPanel {
     popups: Vec<PopupKind>,
 }
 
+/// Resolves the real app icon bitmap for a notification via `shell:AppsFolder\<aumid>`,
+/// running process executables, and finally the avatar file path.
+pub fn app_icon_for(dev: &crate::render::device::RenderDevice, aumid: &str, app: &str, avatar: Option<&str>) -> Option<ID2D1Bitmap1> {
+    if !aumid.trim().is_empty() {
+        let src = format!("shell:AppsFolder\\{}", aumid.trim());
+        if let Ok(bmp) = crate::taskbar::icons::shell_icon(dev, &src, 64) {
+            return Some(bmp);
+        }
+    }
+    for exe in crate::taskbar::winwatch::running_exes_matching(aumid, app) {
+        if let Ok(bmp) = crate::taskbar::icons::shell_icon(dev, &exe, 64) {
+            return Some(bmp);
+        }
+        if let Ok(bmp) = crate::render::image::exe_icon(dev, &exe) {
+            return Some(bmp);
+        }
+    }
+    if let Some(path) = avatar
+        && let Ok(bytes) = std::fs::read(path)
+        && let Ok(art) = crate::render::image::decode_art(dev, &bytes, 64)
+    {
+        return Some(art.bitmap);
+    }
+    None
+}
+
+fn icon_key(aumid: &str, app: &str) -> String {
+    if !aumid.is_empty() { aumid.to_string() } else { app.to_string() }
+}
+
 impl NotifPanel {
     pub fn new(ctx_tx: &crate::events::EventSender) -> Self {
         let identity = has_package_identity();
@@ -128,14 +159,12 @@ impl NotifPanel {
             if self.avatars.len() >= 32 {
                 break;
             }
-            let Some(path) = &item.avatar else { continue };
-            if self.avatars.contains_key(path) {
+            let key = icon_key(&item.aumid, &item.app);
+            if self.avatars.contains_key(&key) {
                 continue;
             }
-            if let Ok(bytes) = std::fs::read(path)
-                && let Ok(art) = crate::render::image::decode_art(dev, &bytes, 64)
-            {
-                self.avatars.insert(path.clone(), art.bitmap);
+            if let Some(bmp) = app_icon_for(dev, &item.aumid, &item.app, item.avatar.as_deref()) {
+                self.avatars.insert(key, bmp);
             }
         }
     }
@@ -201,22 +230,25 @@ impl NotifPanel {
         p.glass_card(r, 12.0);
         hits.push(HitRegion { rect: r, action: Action::Notif(NotifAction::Open(it.id)), drag: false });
         let otp = super::otp::extract_otp(&it.title, &it.body);
-        let otp_w = if let Some(code) = &otp {
+        let url = if otp.is_none() { super::store::extract_first_url(&it.title, &it.body) } else { None };
+        let pill_w = if let Some(code) = &otp {
             let label = format!("Chép {code}");
             let st = TextStyle { size: 11.0, weight: 600, mono: true, ..TextStyle::default() };
             (p.text_width(&label, &st) + 16.0).max(74.0)
+        } else if url.is_some() {
+            64.0
         } else {
             0.0
         };
-        let avatar_bmp = it.avatar.as_ref().and_then(|path| self.avatars.get(path));
+        let avatar_bmp = self.avatars.get(&icon_key(&it.aumid, &it.app));
         let x = if let Some(bmp) = avatar_bmp {
-            let av = RectF { x: r.x + 10.0, y: r.y + (r.h - 36.0) / 2.0, w: 36.0, h: 36.0 };
-            p.image(bmp, av, 10.0);
-            r.x + 54.0
+            let av = RectF { x: r.x + 12.0, y: r.y + (r.h - 28.0) / 2.0, w: 28.0, h: 28.0 };
+            p.scaled_image(bmp, av);
+            r.x + 50.0
         } else {
             r.x + 12.0
         };
-        let right_pad = if otp_w > 0.0 { 94.0 + otp_w + 8.0 } else { 94.0 };
+        let right_pad = if pill_w > 0.0 { 94.0 + pill_w + 8.0 } else { 94.0 };
         let w = (r.x + r.w - right_pad - x).max(0.0);
         let title = TextStyle { size: 12.5, weight: 700, color: theme.text, ..TextStyle::default() };
         p.text(&it.title, RectF { x, y: r.y + 8.0, w, h: 18.0 }, &title);
@@ -226,11 +258,17 @@ impl NotifPanel {
         let age = TextStyle { size: 11.0, color: theme.subtext, align: Align::Right, ..TextStyle::default() };
         p.text(&relative_time(now, it.at_ms), RectF { x: r.x + r.w - 114.0, y: r.y + 8.0, w: 50.0, h: 18.0 }, &age);
         if let Some(code) = &otp {
-            let btn = RectF { x: r.x + r.w - 64.0 - otp_w, y: r.y + 26.0, w: otp_w, h: 22.0 };
+            let btn = RectF { x: r.x + r.w - 64.0 - pill_w, y: r.y + 26.0, w: pill_w, h: 22.0 };
             p.round_rect(btn, 11.0, Rgba(theme.accent.0, theme.accent.1, theme.accent.2, 0x30));
             let st = TextStyle { size: 11.0, weight: 700, color: theme.accent, align: Align::Center, mono: true, ..TextStyle::default() };
             p.text(&format!("Chép {code}"), btn, &st);
             hits.push(HitRegion { rect: btn, action: Action::Notif(NotifAction::CopyOtp(it.id)), drag: false });
+        } else if url.is_some() {
+            let btn = RectF { x: r.x + r.w - 64.0 - pill_w, y: r.y + 26.0, w: pill_w, h: 22.0 };
+            p.round_rect(btn, 11.0, Rgba(theme.accent.0, theme.accent.1, theme.accent.2, 0x28));
+            let st = TextStyle { size: 11.0, weight: 600, color: theme.accent, align: Align::Center, ..TextStyle::default() };
+            p.text("Mở link", btn, &st);
+            hits.push(HitRegion { rect: btn, action: Action::Notif(NotifAction::OpenUrl(it.id)), drag: false });
         }
         let mute = RectF { x: r.x + r.w - 58.0, y: r.y + 4.0, w: 26.0, h: 26.0 };
         p.icon(GLYPH_MUTE, mute, 11.0, theme.subtext);
@@ -261,7 +299,7 @@ impl Panel for NotifPanel {
     fn draw(&mut self, p: &mut Painter, area: RectF, hits: &mut Vec<HitRegion>) {
         match self.access {
             Access::NoIdentity => {
-                self.draw_message(p, RectF { h: area.h - 40.0, ..area }, "Thông báo cần quyền truy cập", "Windows sẽ hỏi một lần; sau đó PixelPerch tự khởi động lại");
+                self.draw_message(p, RectF { h: area.h - 40.0, ..area }, "Thông báo cần quyền truy cập", "Windows sẽ hỏi một lần; sau đó Vellun tự khởi động lại");
                 let accent = p.theme.accent;
                 let b = RectF { x: area.x + (area.w - 104.0) / 2.0, y: area.y + area.h / 2.0 + 24.0, w: 104.0, h: 30.0 };
                 p.round_rect(b, 15.0, accent);
@@ -284,7 +322,8 @@ impl Panel for NotifPanel {
         if groups.is_empty() {
             return self.draw_message(p, list, "Không có thông báo mới", "Thông báo mới từ các ứng dụng sẽ hiện ở đây");
         }
-        self.scroll = self.scroll.clamp(0.0, (list_height(&groups) - list.h).max(0.0));
+        let total_h = list_height(&groups);
+        self.scroll = self.scroll.clamp(0.0, (total_h - list.h).max(0.0));
         let now = now_unix_ms();
         let theme = p.theme.clone();
         p.push_clip(list);
@@ -294,7 +333,7 @@ impl Panel for NotifPanel {
             p.text(app, RectF { x: list.x + 4.0, y, w: list.w - 8.0, h: GROUP_H }, &st);
             y += GROUP_H;
             for it in items {
-                let r = RectF { x: list.x, y, w: list.w, h: ITEM_H };
+                let r = RectF { x: list.x, y, w: list.w - 6.0, h: ITEM_H };
                 if r.y + r.h >= list.y && r.y <= list.y + list.h {
                     self.draw_item(p, r, it, now, hits);
                 }
@@ -302,8 +341,9 @@ impl Panel for NotifPanel {
             }
         }
         p.pop_clip();
+        p.v_scrollbar(list, self.scroll, total_h);
         // Rows scrolled out of view must not take clicks.
-        hits.retain(|h| !matches!(h.action, Action::Notif(NotifAction::Open(_) | NotifAction::CopyOtp(_) | NotifAction::Dismiss(_) | NotifAction::Mute(_)))
+        hits.retain(|h| !matches!(h.action, Action::Notif(NotifAction::Open(_) | NotifAction::OpenUrl(_) | NotifAction::CopyOtp(_) | NotifAction::Dismiss(_) | NotifAction::Mute(_)))
             || (h.rect.y + h.rect.h > list.y && h.rect.y < list.y + list.h));
     }
 
@@ -313,6 +353,12 @@ impl Panel for NotifPanel {
             NotifAction::Open(id) => {
                 if let Some(i) = self.store.items.iter().find(|i| i.id == id) {
                     open_target(&i.aumid, &i.app, &i.title);
+                    ctx.tx.send(AppEvent::CloseIsland);
+                }
+            }
+            NotifAction::OpenUrl(id) => {
+                if let Some(url) = self.store.items.iter().find(|i| i.id == id).and_then(|i| super::store::extract_first_url(&i.title, &i.body)) {
+                    crate::controls::system::open(&url);
                     ctx.tx.send(AppEvent::CloseIsland);
                 }
             }

@@ -1,5 +1,5 @@
-//! The Agent tab: Antigravity quota cards (5h & Weekly via `agy usage`),
-//! live session activity in plain Vietnamese, and one-click hooks.json setup.
+//! The Agent tab: Antigravity quota cards (prioritized by highest 5h %),
+//! plain-Vietnamese session activity, and one-click hooks.json setup.
 
 use std::collections::HashSet;
 
@@ -19,11 +19,15 @@ use crate::popups::PopupKind;
 use crate::ui::hit::{Action, HitRegion};
 use crate::ui::painter::{Align, Painter, TextStyle};
 
-const HEAD_H: f32 = 26.0;
-const QUOTA_H: f32 = 62.0;
-const ROW_H: f32 = 46.0;
+const HEAD_H: f32 = 28.0;
+const SEC_H: f32 = 16.0;
+const QUOTA_H: f32 = 84.0;
+const ROW_H: f32 = 43.0;
 const ROW_GAP: f32 = 6.0;
+const WHEEL_STEP: f32 = 43.0;
 const GLYPH_BOT: char = '\u{E99A}';
+const GLYPH_REFRESH: char = '\u{E72C}';
+const GLYPH_TRASH: char = '\u{E74D}';
 const CLEAR_CONFIRM_MS: u64 = 3000;
 const STOP_QUOTA_COOLDOWN_MS: i64 = 20_000;
 const COLOR_DONE: Rgba = Rgba(0x34, 0xC7, 0x59, 0xFF);
@@ -88,33 +92,27 @@ fn window_label(b: &QuotaBucket) -> &str {
 }
 
 fn short_group_title(name: &str) -> &str {
-    if name.eq_ignore_ascii_case("Claude and GPT models") {
+    if name.eq_ignore_ascii_case("Gemini Models") {
+        "Gemini"
+    } else if name.eq_ignore_ascii_case("Claude and GPT models") {
         "Claude & GPT"
+    } else if let Some(s) = name.strip_suffix(" Models").or_else(|| name.strip_suffix(" models")) {
+        s
     } else {
         name
     }
 }
 
-fn bucket_value_text(b: &QuotaBucket, now_ms: i64) -> String {
-    let cd = format_reset_countdown(b.reset_unix_secs, now_ms);
-    let pace_tag = match estimate_pace(b.pct, b.reset_unix_secs, b.window_secs, now_ms) {
-        Some(PaceStatus::WillRunOut) => " !",
-        Some(PaceStatus::Tight) => " ·",
-        _ => "",
-    };
-    if cd.is_empty() {
-        format!("{}%{pace_tag}", b.pct)
-    } else {
-        format!("{}% · {cd}{pace_tag}", b.pct)
-    }
+fn is_five_hour(b: &QuotaBucket) -> bool {
+    b.window == "5h" || b.id.contains("5h")
 }
 
-fn session_meta_text(s: &AgentSession, now_ms: i64) -> String {
-    let rel = relative_time(now_ms, s.updated_at_ms);
-    if s.tokens.output > 0 {
-        format!("{rel} · {} out", fmt_tokens(s.tokens.output))
+fn bucket_value_text(b: &QuotaBucket, now_ms: i64) -> String {
+    let cd = format_reset_countdown(b.reset_unix_secs, now_ms);
+    if cd.is_empty() {
+        format!("{}%", b.pct)
     } else {
-        rel
+        format!("{}% · {cd}", b.pct)
     }
 }
 
@@ -128,6 +126,7 @@ pub struct AgentPanel {
     quota_err: Option<String>,
     warn_pct: u8,
     warned_buckets: HashSet<(String, Option<i64>)>,
+    scroll: f32,
     popups: Vec<PopupKind>,
 }
 
@@ -145,6 +144,7 @@ impl AgentPanel {
             quota_err: None,
             warn_pct: crate::config::AgentCfg::default().low_quota_warn_pct,
             warned_buckets: HashSet::new(),
+            scroll: 0.0,
             popups: Vec::new(),
         }
     }
@@ -187,96 +187,169 @@ impl AgentPanel {
             return (err.clone(), COLOR_ERR, false);
         }
         if self.quota_loading {
-            return ("Đang cập nhật quota…".into(), COLOR_DONE, false);
+            return ("Đang tải…".into(), COLOR_DONE, false);
         }
         if let Some(err) = &self.quota_err {
             return (err.clone(), COLOR_WARN, false);
         }
         if let Some(q) = &self.store.quota {
-            return (format!("Quota · {}", relative_time(now_ms, q.fetched_at_ms)), COLOR_DONE, true);
+            return (format!("Antigravity · {}", relative_time(now_ms, q.fetched_at_ms)), COLOR_DONE, true);
         }
-        ("Antigravity Monitor".into(), COLOR_DONE, false)
+        ("Antigravity".into(), COLOR_DONE, false)
     }
 
     fn draw_head(&self, p: &mut Painter, r: RectF, hits: &mut Vec<HitRegion>, now_ms: i64) {
         let theme = p.theme.clone();
-        let clear_label = if self.clear_armed.is_some_and(|at| tick_ms().saturating_sub(at) <= CLEAR_CONFIRM_MS) {
-            "Xóa?"
-        } else {
-            "Xóa"
-        };
-        let hook_label = if self.hook_on { "Đã gắn Hook" } else { "Gắn Hook" };
-        let refresh_label = if self.quota_loading { "Đang tải" } else { "Làm mới" };
-
+        let armed = self.clear_armed.is_some_and(|at| tick_ms().saturating_sub(at) <= CLEAR_CONFIRM_MS);
+        let btn_h = 26.0;
+        let btn_y = r.y + (r.h - btn_h) * 0.5;
         let st_btn = TextStyle { size: 11.0, weight: 600, color: theme.text, align: Align::Center, ..TextStyle::default() };
-        let clear_w = (p.text_width(clear_label, &st_btn) + 16.0).max(42.0);
-        let hook_w = (p.text_width(hook_label, &st_btn) + 18.0).max(80.0);
-        let ref_w = (p.text_width(refresh_label, &st_btn) + 16.0).max(58.0);
 
-        let clear_r = RectF { x: r.x + r.w - clear_w, y: r.y + 1.0, w: clear_w, h: 24.0 };
-        p.round_rect(clear_r, 12.0, fade(theme.text, 0x18));
-        p.text(clear_label, clear_r, &st_btn);
+        // Right cluster: compact Clear circle (widens to confirm), Refresh circle, and concise Hook capsule.
+        let clear_w = if armed { 58.0 } else { btn_h };
+        let clear_r = RectF { x: r.x + r.w - clear_w, y: btn_y, w: clear_w, h: btn_h };
+        p.round_rect(clear_r, btn_h * 0.5, if armed { fade(COLOR_ERR, 0x30) } else { fade(theme.text, 0x12) });
+        p.stroke_round_rect_fresnel(clear_r.inset(0.5), btn_h * 0.5 - 0.5, 1.0, 0.72);
+        if armed {
+            p.text("Xóa?", clear_r, &TextStyle { color: COLOR_ERR, ..st_btn });
+        } else {
+            p.icon(GLYPH_TRASH, clear_r, 11.5, theme.subtext);
+        }
         hits.push(HitRegion { rect: clear_r, action: Action::Agent(AgentAction::Clear), drag: false });
 
-        let hook_r = RectF { x: clear_r.x - 5.0 - hook_w, y: r.y + 1.0, w: hook_w, h: 24.0 };
-        let hook_bg = if self.hook_on { fade(theme.accent, 0x30) } else { fade(theme.text, 0x18) };
-        p.round_rect(hook_r, 12.0, hook_bg);
-        p.text(hook_label, hook_r, &TextStyle { color: if self.hook_on { theme.accent } else { theme.text }, ..st_btn });
-        hits.push(HitRegion { rect: hook_r, action: Action::Agent(AgentAction::ToggleHook), drag: false });
-
-        let ref_r = RectF { x: hook_r.x - 5.0 - ref_w, y: r.y + 1.0, w: ref_w, h: 24.0 };
-        p.round_rect(ref_r, 12.0, fade(theme.text, 0x14));
-        p.text(refresh_label, ref_r, &TextStyle { color: if self.quota_loading { theme.subtext } else { theme.text }, ..st_btn });
+        let ref_r = RectF { x: clear_r.x - 6.0 - btn_h, y: btn_y, w: btn_h, h: btn_h };
+        p.round_rect(ref_r, btn_h * 0.5, fade(theme.text, 0x12));
+        p.stroke_round_rect_fresnel(ref_r.inset(0.5), btn_h * 0.5 - 0.5, 1.0, 0.72);
+        p.icon(GLYPH_REFRESH, ref_r, 11.5, if self.quota_loading { theme.subtext } else { theme.text });
         hits.push(HitRegion { rect: ref_r, action: Action::Agent(AgentAction::RefreshQuota), drag: false });
 
-        let (sum, hint_c, use_subtext) = self.header_status(now_ms);
-        let c = if use_subtext { theme.subtext } else { hint_c };
+        let hook_w = 60.0;
+        let hook_r = RectF { x: ref_r.x - 6.0 - hook_w, y: btn_y, w: hook_w, h: btn_h };
+        let hook_bg = if self.hook_on { fade(COLOR_DONE, 0x1E) } else { fade(theme.text, 0x12) };
+        let hook_dot = if self.hook_on { COLOR_DONE } else { theme.subtext };
+        p.round_rect(hook_r, btn_h * 0.5, hook_bg);
+        p.stroke_round_rect_fresnel(hook_r.inset(0.5), btn_h * 0.5 - 0.5, 1.0, if self.hook_on { 0.9 } else { 0.72 });
+        if self.hook_on {
+            p.glow(hook_r.x + 12.0, hook_r.y + hook_r.h * 0.5, 6.0, fade(COLOR_DONE, 0x55));
+        }
+        p.circle(hook_r.x + 12.0, hook_r.y + hook_r.h * 0.5, 3.0, hook_dot);
         p.text(
-            &sum,
-            RectF { x: r.x, y: r.y, w: (ref_r.x - r.x - 8.0).max(0.0), h: r.h },
-            &TextStyle { size: 11.5, weight: 600, color: c, ..TextStyle::default() },
+            "Hook",
+            RectF { x: hook_r.x + 18.0, y: hook_r.y, w: hook_r.w - 24.0, h: hook_r.h },
+            &TextStyle { color: if self.hook_on { theme.text } else { theme.subtext }, ..st_btn },
         );
+        hits.push(HitRegion { rect: hook_r, action: Action::Agent(AgentAction::ToggleHook), drag: false });
+
+        // Left: Sparkle + crisp brand title + muted update age / warning.
+        p.ai_sparkle(r.x + 8.0, r.y + r.h * 0.5, 6.0, theme.accent);
+        let brand_st = TextStyle { size: 13.5, weight: 700, color: theme.text, ..TextStyle::default() };
+        let brand_w = p.text_width("Antigravity", &brand_st).ceil() + 2.0;
+        p.text("Antigravity", RectF { x: r.x + 21.0, y: r.y, w: brand_w, h: r.h }, &brand_st);
+        let (age_txt, age_col, ok) = self.header_status(now_ms);
+        let meta = if ok {
+            age_txt.strip_prefix("Antigravity · ").unwrap_or("").to_string()
+        } else if age_txt == "Antigravity" {
+            String::new()
+        } else {
+            age_txt
+        };
+        if !meta.is_empty() {
+            let mx = r.x + 21.0 + brand_w + 8.0;
+            let mw = (hook_r.x - mx - 10.0).max(0.0);
+            if mw > 24.0 {
+                p.text(
+                    &meta,
+                    RectF { x: mx, y: r.y + 1.0, w: mw, h: r.h },
+                    &TextStyle { size: 10.5, weight: 400, color: if ok { theme.subtext } else { age_col }, ..TextStyle::default() },
+                );
+            }
+        }
     }
 
-    fn draw_quota_card(&self, p: &mut Painter, r: RectF, g: &QuotaGroup, now_ms: i64) {
+    fn draw_quota_card(&self, p: &mut Painter, r: RectF, g: &QuotaGroup, is_primary: bool, now_ms: i64) {
         let theme = p.theme.clone();
-        p.glass_card(r, 12.0);
-        p.text(
-            short_group_title(&g.name),
-            RectF { x: r.x + 10.0, y: r.y + 4.0, w: r.w - 20.0, h: 17.0 },
-            &TextStyle { size: 11.5, weight: 600, color: theme.text, ..TextStyle::default() },
-        );
-        let mut y = r.y + 24.0;
-        for b in g.buckets.iter().take(2) {
-            let lbl_w = 30.0;
-            let val_w = 82.0;
+        p.glass_card(r, 14.0);
+        if is_primary {
+            p.stroke_round_rect(r.inset(0.5), 13.5, 1.0, fade(theme.accent, 0x52));
+        }
+
+        let mut buckets: Vec<&QuotaBucket> = g.buckets.iter().collect();
+        buckets.sort_by_key(|b| if is_five_hour(b) { 0u8 } else { 1u8 });
+        let five_h = buckets.first().copied();
+        let weekly = buckets.get(1).copied();
+        let hero_pct = five_h.map(|b| b.pct).unwrap_or(0);
+        let hero_pace = five_h.and_then(|b| estimate_pace(b.pct, b.reset_unix_secs, b.window_secs, now_ms));
+        let hero_col = match hero_pace {
+            Some(PaceStatus::WillRunOut) => COLOR_ERR,
+            Some(PaceStatus::Tight) if hero_pct > 10 => COLOR_WARN,
+            _ => quota_color(hero_pct),
+        };
+
+        // Row 1: Group name + quiet primary dot (left) · 5h reset countdown (right).
+        let pad_x = 14.0;
+        let title = short_group_title(&g.name);
+        let title_st = TextStyle { size: 12.5, weight: 600, color: theme.text, ..TextStyle::default() };
+        let title_w = p.text_width(title, &title_st).ceil() + 2.0;
+        p.text(title, RectF { x: r.x + pad_x, y: r.y + 9.0, w: title_w, h: 16.0 }, &title_st);
+        if is_primary {
+            p.circle(r.x + pad_x + title_w + 6.0, r.y + 17.0, 2.8, theme.accent);
+        }
+        if let Some(b) = five_h {
+            let cd = format_reset_countdown(b.reset_unix_secs, now_ms);
+            let lbl = if cd.is_empty() { "5h".to_string() } else { format!("5h · {cd}") };
             p.text(
-                window_label(b),
-                RectF { x: r.x + 10.0, y, w: lbl_w, h: 16.0 },
-                &TextStyle { size: 10.5, color: theme.subtext, ..TextStyle::default() },
+                &lbl,
+                RectF { x: r.x + r.w - pad_x - 86.0, y: r.y + 9.0, w: 86.0, h: 16.0 },
+                &TextStyle { size: 10.5, weight: 500, color: theme.subtext, align: Align::Right, mono: true, ..TextStyle::default() },
             );
-            let bar_x = r.x + 10.0 + lbl_w + 4.0;
-            let bar_w = (r.w - 20.0 - lbl_w - val_w - 10.0).max(20.0);
-            let bar_r = RectF { x: bar_x, y: y + 5.0, w: bar_w, h: 6.0 };
-            p.round_rect(bar_r, 3.0, fade(theme.text, 0x1E));
+        }
+
+        // Row 2: Big mono 5h % hero (left) + glowing 5h bar (right, no duplicate %).
+        let hero_txt = format!("{hero_pct}%");
+        let hero_w = 58.0;
+        p.text(
+            &hero_txt,
+            RectF { x: r.x + pad_x, y: r.y + 27.0, w: hero_w, h: 28.0 },
+            &TextStyle { size: 22.0, weight: 700, color: hero_col, mono: true, ..TextStyle::default() },
+        );
+        let bar1_x = r.x + pad_x + hero_w + 8.0;
+        let bar1_w = (r.x + r.w - pad_x - bar1_x).max(24.0);
+        let bar1_h = 6.0;
+        let bar1_r = RectF { x: bar1_x, y: r.y + 39.0, w: bar1_w, h: bar1_h };
+        p.round_rect(bar1_r, bar1_h * 0.5, fade(theme.text, 0x1A));
+        if hero_pct > 0 {
+            let fill_w = (bar1_w * (hero_pct as f32 / 100.0)).max(bar1_h).min(bar1_w);
+            p.glow(bar1_x + fill_w, bar1_r.y + bar1_h * 0.5, 9.0, fade(hero_col, 0x3A));
+            p.round_rect(RectF { w: fill_w, ..bar1_r }, bar1_h * 0.5, hero_col);
+        }
+
+        // Row 3: Compact secondary weekly bar + aligned mono readout.
+        if let Some(b) = weekly {
+            let wy = r.y + 60.0;
+            let lbl_w = 32.0;
+            let val_w = 88.0;
+            p.text(window_label(b), RectF { x: r.x + pad_x, y: wy, w: lbl_w, h: 16.0 }, &TextStyle { size: 10.5, color: theme.subtext, ..TextStyle::default() });
+            let bar_x = r.x + pad_x + lbl_w + 4.0;
+            let bar_w = (r.x + r.w - pad_x - val_w - 8.0 - bar_x).max(20.0);
+            let bar_h = 4.5;
+            let bar_r = RectF { x: bar_x, y: wy + (16.0 - bar_h) * 0.5, w: bar_w, h: bar_h };
             let pace = estimate_pace(b.pct, b.reset_unix_secs, b.window_secs, now_ms);
             let bar_c = match pace {
                 Some(PaceStatus::WillRunOut) => COLOR_ERR,
                 Some(PaceStatus::Tight) if b.pct > 10 => COLOR_WARN,
                 _ => quota_color(b.pct),
             };
+            p.round_rect(bar_r, bar_h * 0.5, fade(theme.text, 0x16));
             if b.pct > 0 {
-                let fill_w = (bar_w * (b.pct as f32 / 100.0)).max(6.0).min(bar_w);
-                p.round_rect(RectF { w: fill_w, ..bar_r }, 3.0, bar_c);
+                let fill_w = (bar_w * (b.pct as f32 / 100.0)).max(bar_h).min(bar_w);
+                p.round_rect(RectF { w: fill_w, ..bar_r }, bar_h * 0.5, bar_c);
             }
-            let val = bucket_value_text(b, now_ms);
-            let val_c = if b.pct <= 25 || matches!(pace, Some(PaceStatus::WillRunOut | PaceStatus::Tight)) { bar_c } else { theme.text };
+            let warn = b.pct <= 25 || matches!(pace, Some(PaceStatus::WillRunOut | PaceStatus::Tight));
             p.text(
-                &val,
-                RectF { x: r.x + r.w - 10.0 - val_w, y, w: val_w, h: 16.0 },
-                &TextStyle { size: 10.5, weight: 600, color: val_c, align: Align::Right, mono: true, ..TextStyle::default() },
+                &bucket_value_text(b, now_ms),
+                RectF { x: r.x + r.w - pad_x - val_w, y: wy, w: val_w, h: 16.0 },
+                &TextStyle { size: 10.5, weight: if warn { 600 } else { 400 }, color: if warn { bar_c } else { theme.subtext }, align: Align::Right, mono: true, ..TextStyle::default() },
             );
-            y += 18.0;
         }
     }
 
@@ -285,37 +358,36 @@ impl AgentPanel {
         if let Some(q) = &self.store.quota
             && !q.groups.is_empty()
         {
-            let shown: Vec<&QuotaGroup> = q.groups.iter().take(4).collect();
-            let gap = 8.0;
-            let row_gap = 6.0;
+            let mut shown: Vec<&QuotaGroup> = q.groups.iter().collect();
+            shown.sort_by(|a, b| super::quota_sort_key(b).cmp(&super::quota_sort_key(a)));
+            shown.truncate(4);
+            let gap = 10.0;
+            let row_gap = 8.0;
             let rows = shown.len().div_ceil(2);
             for (row_idx, chunk) in shown.chunks(2).enumerate() {
                 let cols = chunk.len();
                 let card_w = (r.w - gap * (cols as f32 - 1.0)) / cols as f32;
                 let y = r.y + row_idx as f32 * (QUOTA_H + row_gap);
                 for (col_idx, g) in chunk.iter().enumerate() {
+                    let rank = row_idx * 2 + col_idx;
                     let cr = RectF { x: r.x + col_idx as f32 * (card_w + gap), y, w: card_w, h: QUOTA_H };
-                    self.draw_quota_card(p, cr, g, now_ms);
+                    self.draw_quota_card(p, cr, g, rank == 0, now_ms);
                 }
             }
             return rows as f32 * QUOTA_H + (rows.saturating_sub(1) as f32) * row_gap;
         }
 
-        let box_h = 38.0;
-        let br = RectF { h: box_h, ..r };
-        p.round_rect(br, 12.0, fade(theme.text, 0x0E));
+        let box_h = 54.0;
+        let br = RectF { x: r.x, y: r.y, w: r.w, h: box_h };
+        p.glass_card(br, 14.0);
         let msg = if self.quota_loading {
-            "Đang lấy % quota Gemini & Claude từ Antigravity…"
+            "Đang lấy hạn mức từ Antigravity…"
         } else if let Some(err) = &self.quota_err {
             err.as_str()
         } else {
-            "Bấm «Làm mới» để xem % quota 5h & Tuần"
+            "Bấm nút làm mới ở trên để tải hạn mức 5h & Tuần"
         };
-        p.text(
-            msg,
-            br,
-            &TextStyle { size: 11.5, color: theme.subtext, align: Align::Center, ..TextStyle::default() },
-        );
+        p.text(msg, br, &TextStyle { size: 11.5, color: theme.subtext, align: Align::Center, ..TextStyle::default() });
         hits.push(HitRegion { rect: br, action: Action::Agent(AgentAction::RefreshQuota), drag: false });
         box_h
     }
@@ -323,26 +395,46 @@ impl AgentPanel {
     fn draw_row(&self, p: &mut Painter, r: RectF, s: &AgentSession, now_ms: i64) {
         let theme = p.theme.clone();
         let st = effective_status(s, now_ms);
-        let (st_label, dot_c) = status_badge(st, theme.accent, theme.subtext);
-        p.glass_card(r, 12.0);
-        p.circle(r.x + 15.0, r.y + r.h / 2.0, 4.5, dot_c);
+        let (_, dot_c) = status_badge(st, theme.accent, theme.subtext);
+        p.glass_card(r, 11.0);
 
-        let right_w = 128.0;
-        let tx = r.x + 28.0;
-        let tw = (r.x + r.w - right_w - tx - 8.0).max(0.0);
-        let model = format_model_name(&s.model);
-        let title = if model.is_empty() { s.workspace.clone() } else { format!("{} · {}", s.workspace, model) };
-        p.text(&title, RectF { x: tx, y: r.y + 6.0, w: tw, h: 18.0 }, &TextStyle { size: 12.5, weight: 600, color: theme.text, ..TextStyle::default() });
-        let detail = if s.turns > 0 { format!("{} · {} lượt", s.detail, s.turns) } else { s.detail.clone() };
-        p.text(&detail, RectF { x: tx, y: r.y + 24.0, w: tw, h: 16.0 }, &TextStyle { size: 11.0, color: theme.subtext, ..TextStyle::default() });
+        let dot_x = r.x + 14.0;
+        let dot_y = r.y + 14.5;
+        if st == SessionStatus::Working {
+            p.glow(dot_x, dot_y, 7.0, fade(dot_c, 0x52));
+        }
+        p.circle(dot_x, dot_y, 3.2, dot_c);
 
-        let rx = r.x + r.w - right_w - 10.0;
-        p.text(st_label, RectF { x: rx, y: r.y + 6.0, w: right_w, h: 18.0 }, &TextStyle { size: 11.5, weight: 600, color: dot_c, align: Align::Right, ..TextStyle::default() });
+        // Right metadata: relative time on top, token output below (no clunky wide pill badge).
+        let meta_w = 78.0;
+        let rx = r.x + r.w - 14.0 - meta_w;
         p.text(
-            &session_meta_text(s, now_ms),
-            RectF { x: rx, y: r.y + 24.0, w: right_w, h: 16.0 },
-            &TextStyle { size: 10.5, color: theme.subtext, align: Align::Right, mono: true, ..TextStyle::default() },
+            &relative_time(now_ms, s.updated_at_ms),
+            RectF { x: rx, y: r.y + 6.0, w: meta_w, h: 16.0 },
+            &TextStyle { size: 10.5, color: theme.subtext, align: Align::Right, ..TextStyle::default() },
         );
+        let tok_txt = if s.tokens.output > 0 { format!("{} out", fmt_tokens(s.tokens.output)) } else { status_badge(st, theme.accent, theme.subtext).0.to_string() };
+        p.text(
+            &tok_txt,
+            RectF { x: rx, y: r.y + 22.0, w: meta_w, h: 15.0 },
+            &TextStyle { size: 10.0, color: if s.tokens.output > 0 { theme.subtext } else { dot_c }, align: Align::Right, mono: s.tokens.output > 0, ..TextStyle::default() },
+        );
+
+        let tx = r.x + 25.0;
+        let max_tw = (rx - tx - 10.0).max(0.0);
+        let ws_st = TextStyle { size: 12.0, weight: 600, color: theme.text, ..TextStyle::default() };
+        let ws_w = p.text_width(&s.workspace, &ws_st).ceil().min(max_tw);
+        p.text(&s.workspace, RectF { x: tx, y: r.y + 6.0, w: ws_w + 2.0, h: 16.0 }, &ws_st);
+        let model = format_model_name(&s.model);
+        if !model.is_empty() && max_tw - ws_w > 40.0 {
+            p.text(
+                &format!("· {model}"),
+                RectF { x: tx + ws_w + 6.0, y: r.y + 6.5, w: (max_tw - ws_w - 6.0).max(0.0), h: 15.0 },
+                &TextStyle { size: 10.5, color: theme.subtext, ..TextStyle::default() },
+            );
+        }
+        let detail = if s.turns > 0 { format!("{} · {} lượt", s.detail, s.turns) } else { s.detail.clone() };
+        p.text(&detail, RectF { x: tx, y: r.y + 22.0, w: max_tw, h: 15.0 }, &TextStyle { size: 10.5, color: theme.subtext, ..TextStyle::default() });
     }
 }
 
@@ -367,6 +459,11 @@ impl Panel for AgentPanel {
         self.trouble = None;
     }
 
+    fn on_wheel(&mut self, delta: i32) -> bool {
+        self.scroll -= delta as f32 / 120.0 * WHEEL_STEP;
+        true
+    }
+
     fn draw(&mut self, p: &mut Painter, area: RectF, hits: &mut Vec<HitRegion>) {
         let theme = p.theme.clone();
         let now_ms = now_unix_ms();
@@ -375,25 +472,40 @@ impl Panel for AgentPanel {
         let q_area = RectF { y: area.y + HEAD_H + 6.0, h: QUOTA_H, ..area };
         let q_used = self.draw_quota_section(p, q_area, hits, now_ms);
 
-        let body_y = q_area.y + q_used + 8.0;
-        let body = RectF { y: body_y, h: (area.y + area.h - body_y).max(0.0), ..area };
+        let sec_y = q_area.y + q_used + 10.0;
+        p.text("Gần đây", RectF { x: area.x + 2.0, y: sec_y, w: 120.0, h: SEC_H }, &TextStyle { size: 11.0, weight: 600, color: theme.subtext, ..TextStyle::default() });
+        if self.store.today.output > 0 {
+            let today_txt = format!("Hôm nay · {} out", fmt_tokens(self.store.today.output));
+            p.text(&today_txt, RectF { x: area.x + 120.0, y: sec_y, w: (area.w - 122.0).max(0.0), h: SEC_H }, &TextStyle { size: 10.5, color: theme.subtext, align: Align::Right, mono: true, ..TextStyle::default() });
+        }
+
+        let body_y = sec_y + SEC_H + 4.0;
+        let body = RectF { x: area.x, y: body_y, w: area.w, h: (area.y + area.h - body_y).max(0.0) };
         if self.store.sessions.is_empty() {
+            let card_h = body.h.min(44.0).max(28.0);
+            let card = RectF { x: body.x, y: body.y, w: body.w, h: card_h };
+            p.glass_card(card, 12.0);
             let msg = if self.hook_on {
-                "Đã gắn Hook — mở chat Antigravity mới để xem tiến trình xử lý"
+                "Chưa có phiên nào — mở chat mới để tự động theo dõi"
             } else {
-                "Bấm «Gắn Hook» để theo dõi trạng thái xử lý từng bước của Antigravity"
+                "Bấm «Hook» ở góc trên để theo dõi tiến trình AI"
             };
-            p.text(msg, body, &TextStyle { size: 11.5, color: theme.subtext, align: Align::Center, ..TextStyle::default() });
+            p.text(msg, card, &TextStyle { size: 11.0, color: theme.subtext, align: Align::Center, ..TextStyle::default() });
             return;
         }
-        let mut y = body.y;
+        let total_h = self.store.sessions.len() as f32 * (ROW_H + ROW_GAP) - ROW_GAP;
+        self.scroll = self.scroll.clamp(0.0, (total_h - body.h).max(0.0));
+        let row_w = if total_h > body.h { body.w - 6.0 } else { body.w };
+        p.push_clip(body);
+        let mut y = body.y - self.scroll;
         for s in &self.store.sessions {
-            if y + ROW_H > body.y + body.h + 1.0 {
-                break;
+            if y + ROW_H >= body.y && y <= body.y + body.h {
+                self.draw_row(p, RectF { x: body.x, y, w: row_w, h: ROW_H }, s, now_ms);
             }
-            self.draw_row(p, RectF { x: body.x, y, w: body.w, h: ROW_H }, s, now_ms);
             y += ROW_H + ROW_GAP;
         }
+        p.pop_clip();
+        p.v_scrollbar(body, self.scroll, total_h);
     }
 
     fn on_action(&mut self, a: &Action, ctx: &mut Ctx) -> bool {
@@ -490,12 +602,12 @@ impl Panel for AgentPanel {
         {
             let mut worst_err = false;
             let mut worst_warn = false;
+            let warn_limit = self.warn_pct.min(20);
             for g in &q.groups {
                 for b in &g.buckets {
-                    let pace = estimate_pace(b.pct, b.reset_unix_secs, b.window_secs, now_ms);
-                    if b.pct <= 10 || pace == Some(PaceStatus::WillRunOut) {
+                    if b.pct <= 10 {
                         worst_err = true;
-                    } else if b.pct <= self.warn_pct {
+                    } else if b.pct <= warn_limit {
                         worst_warn = true;
                     }
                 }
@@ -546,6 +658,8 @@ mod tests {
         assert_eq!(quota_color(80), COLOR_DONE);
         assert_eq!(quota_color(18), COLOR_WARN);
         assert_eq!(quota_color(8), COLOR_ERR);
+        assert_eq!(short_group_title("Gemini Models"), "Gemini");
+        assert_eq!(short_group_title("Claude and GPT models"), "Claude & GPT");
         let b = QuotaBucket { id: "gemini-weekly".into(), window: "weekly".into(), pct: 82, reset_unix_secs: None, window_secs: None };
         assert_eq!(window_label(&b), "Tuần");
         assert_eq!(bucket_value_text(&b, 0), "82%");

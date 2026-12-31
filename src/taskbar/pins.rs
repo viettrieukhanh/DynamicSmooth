@@ -146,11 +146,37 @@ fn item_entry(list: &[u8]) -> Option<String> {
     Some(pin_entry(&name, parent.as_deref()))
 }
 
-/// Windows' own taskbar pins, in its order.
-/// Pins of apps that are no longer installed are left out.
+/// Reads sorted `.lnk` shortcuts from a Windows `User Pinned\TaskBar` folder.
+fn lnk_entries_in(dir: &std::path::Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut paths: Vec<std::path::PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")))
+        .collect();
+    paths.sort();
+    paths.into_iter().map(|p| p.to_string_lossy().into_owned()).collect()
+}
+
+fn user_pinned_taskbar_dir() -> Option<std::path::PathBuf> {
+    let appdata = known_folder("{3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("APPDATA").map(std::path::PathBuf::from))?;
+    Some(appdata.join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"))
+}
+
+/// Windows' own taskbar pins, in its order, falling back to the
+/// `User Pinned\TaskBar` shortcuts folder when `Taskband\Favorites` is empty
+/// or unreadable (e.g. fresh Windows profiles). Uninstalled apps are skipped.
 pub fn import_windows_pins() -> Vec<String> {
-    read_favorites()
+    let from_reg: Vec<String> = read_favorites()
         .map(|blob| parse_favorites(&blob).into_iter().filter_map(item_entry).filter(|e| super::icons::opens(e)).collect())
+        .unwrap_or_default();
+    if !from_reg.is_empty() {
+        return from_reg;
+    }
+    user_pinned_taskbar_dir()
+        .map(|dir| lnk_entries_in(&dir).into_iter().filter(|e| super::icons::opens(e)).collect())
         .unwrap_or_default()
 }
 
@@ -299,6 +325,21 @@ mod tests {
     fn favorites_blob_splits_into_item_lists_and_stops_at_the_end_mark() {
         let blob = [0u8, 2, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0xFF, 0, 9];
         assert_eq!(parse_favorites(&blob), vec![&[0u8, 0][..], &[1u8, 0, 0][..]]);
+    }
+
+    #[test]
+    fn lnk_entries_reads_only_shortcuts_sorted() {
+        let dir = std::env::temp_dir().join("dynamicsmooth_user_pinned_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Zebra.lnk"), b"").unwrap();
+        std::fs::write(dir.join("Alpha.LNK"), b"").unwrap();
+        std::fs::write(dir.join("desktop.ini"), b"").unwrap();
+        let got = lnk_entries_in(&dir);
+        assert_eq!(got.len(), 2);
+        assert!(got[0].ends_with("Alpha.LNK"));
+        assert!(got[1].ends_with("Zebra.lnk"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

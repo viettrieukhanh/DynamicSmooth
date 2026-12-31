@@ -144,18 +144,18 @@ pub struct IslandCfg {
 impl Default for IslandCfg {
     fn default() -> Self {
         Self {
-            shape: Shape::Hanging,
-            collapsed_w: 200.0,
-            collapsed_h: 34.0,
-            expanded_w: 560.0,
-            expanded_h: 260.0,
-            radius_collapsed: 17.0,
-            radius_expanded: 28.0,
-            top_offset: 8.0,
-            collapse_delay_ms: 350,
-            hover_delay_ms: 250,
+            shape: Shape::Floating,
+            collapsed_w: 320.0,
+            collapsed_h: 44.0,
+            expanded_w: 600.0,
+            expanded_h: 300.0,
+            radius_collapsed: 20.0,
+            radius_expanded: 24.0,
+            top_offset: 2.0,
+            collapse_delay_ms: 1000,
+            hover_delay_ms: 300,
             hide_in_fullscreen: true,
-            dodge: Dodge::Hide,
+            dodge: Dodge::Slim,
             idle: Idle::Clock,
             slim_w: 120.0,
             slim_h: 6.0,
@@ -276,11 +276,17 @@ impl Default for PopupsCfg {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Default)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MusicCfg {
     /// The island takes on the music's colour while it plays.
     pub tint: bool,
+}
+
+impl Default for MusicCfg {
+    fn default() -> Self {
+        Self { tint: true }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -303,7 +309,7 @@ impl Default for ClipboardCfg {
             max_items: 200,
             capture_private: !crate::store::STORE,
             paste_on_click: true,
-            key: Hotkey::parse("ctrl+shift+v").unwrap_or_default(),
+            key: Hotkey::parse("win+v").unwrap_or_default(),
         }
     }
 }
@@ -447,26 +453,26 @@ pub struct TaskbarCfg {
 impl Default for TaskbarCfg {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             preview: false,
             monitors: BarMonitors::All,
             shape: BarShape::Island,
-            edge: BarEdge::Auto,
+            edge: BarEdge::Right,
             autohide: true,
-            hide: BarHide::Maximized,
+            hide: BarHide::Always,
             apps: BarApps::All,
             badges: true,
             zoom: true,
             speed: BarSpeed::Normal,
-            desktop: false,
-            search: true,
-            mic: true,
+            desktop: true,
+            search: false,
+            mic: false,
             network: true,
-            clock: false,
+            clock: true,
             ai_ring: true,
-            height: 48.0,
-            gap: 10.0,
-            icons: 110.0,
+            height: 50.0,
+            gap: 15.0,
+            icons: 140.0,
             pinned: None,
         }
     }
@@ -679,57 +685,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn taskbar_defaults_off_48_all_monitors_not_imported() {
+    fn taskbar_defaults_match_vellun_preset() {
         let t = Config::default().taskbar;
-        assert!(!t.enabled && !t.preview);
-        assert_eq!((t.monitors, t.edge, t.height, t.pinned.clone()), (BarMonitors::All, BarEdge::Auto, 48.0, None));
+        assert!(t.enabled && !t.preview);
+        assert_eq!(
+            (t.monitors, t.edge, t.height, t.gap, t.icons, t.hide, t.clock, t.desktop, t.mic, t.search, t.pinned.clone()),
+            (BarMonitors::All, BarEdge::Right, 50.0, 15.0, 140.0, BarHide::Always, true, true, false, false, None)
+        );
     }
 
     #[test]
-    fn an_island_dock_gap_defaults_to_8_and_is_clamped() {
+    fn an_island_dock_gap_defaults_to_15_and_is_clamped() {
         let island = TaskbarCfg { shape: BarShape::Island, ..TaskbarCfg::default() };
-        assert_eq!(island.gap_dip(), 10.0);
+        assert_eq!(island.gap_dip(), 15.0);
         assert_eq!(TaskbarCfg { gap: 99.0, ..island }.gap_dip(), 24.0);
     }
 
     #[test]
-    fn the_dock_hangs_flush_from_its_edge_by_default() {
+    fn the_dock_floats_by_default() {
         let t = TaskbarCfg::default();
-        assert_eq!((t.shape, t.gap_dip()), (BarShape::Island, 10.0));
+        assert_eq!((t.shape, t.gap_dip()), (BarShape::Island, 15.0));
         assert_eq!(parse("[taskbar]\nshape = \"notch\"\n").unwrap().taskbar.shape, BarShape::Notch);
     }
 
     #[test]
-    fn the_dock_hides_over_maximised_windows_by_default() {
-        assert_eq!(TaskbarCfg::default().hiding(), BarHide::Maximized);
+    fn the_dock_hides_always_by_default() {
+        assert_eq!(TaskbarCfg::default().hiding(), BarHide::Always);
         let hiding = |text: &str| parse(text).unwrap().taskbar.hiding();
-        assert_eq!(hiding("[taskbar]\nhide = \"always\"\n"), BarHide::Always);
+        assert_eq!(hiding("[taskbar]\nhide = \"maximized\"\n"), BarHide::Maximized);
         assert_eq!(hiding("[taskbar]\nautohide = false\nhide = \"always\"\n"), BarHide::Off);
     }
 
     #[test]
-    fn edge_parses_and_defaults_to_auto() {
-        assert_eq!(TaskbarCfg::default().edge, BarEdge::Auto);
+    fn edge_parses_and_defaults_to_right() {
+        assert_eq!(TaskbarCfg::default().edge, BarEdge::Right);
         assert_eq!(parse("[taskbar]\nedge = \"left\"\n").unwrap().taskbar.edge, BarEdge::Left);
     }
 
     #[test]
-    fn the_music_colour_on_the_island_is_off_until_chosen() {
-        assert!(!MusicCfg::default().tint);
-        assert!(parse("[music]
-tint = true
-").unwrap().music.tint);
+    fn the_music_colour_on_the_island_defaults_on() {
+        assert!(MusicCfg::default().tint);
+        assert!(!parse("[music]\ntint = false\n").unwrap().music.tint);
     }
 
     #[test]
     fn the_docks_speed_and_show_desktop_are_read() {
         let d = TaskbarCfg::default();
-        assert_eq!((d.speed, d.desktop), (BarSpeed::Normal, false));
+        assert_eq!((d.speed, d.desktop), (BarSpeed::Normal, true));
         let c = parse("[taskbar]
 speed = \"calm\"
-desktop = true
+desktop = false
 ").unwrap();
-        assert_eq!((c.taskbar.speed, c.taskbar.desktop), (BarSpeed::Calm, true));
+        assert_eq!((c.taskbar.speed, c.taskbar.desktop), (BarSpeed::Calm, false));
         assert_eq!(parse("[taskbar]
 speed = \"quick\"
 ").unwrap().taskbar.speed, BarSpeed::Quick);
@@ -751,10 +758,19 @@ speed = \"quick\"
         let c = parse("").unwrap();
         assert_eq!(c.panels, PANELS);
         assert_eq!(c.theme, "glass");
-        assert!(!c.music.tint);
+        assert!(c.music.tint);
         assert_eq!(c.clipboard.max_items, 200);
-        assert_eq!(c.island.collapsed_w, 200.0);
-        assert_eq!(c.island.shape, Shape::Hanging);
+        assert_eq!(c.island.collapsed_w, 320.0);
+        assert_eq!(c.island.collapsed_h, 44.0);
+        assert_eq!(c.island.expanded_w, 600.0);
+        assert_eq!(c.island.expanded_h, 300.0);
+        assert_eq!(c.island.radius_collapsed, 20.0);
+        assert_eq!(c.island.radius_expanded, 24.0);
+        assert_eq!(c.island.top_offset, 2.0);
+        assert_eq!(c.island.shape, Shape::Floating);
+        assert_eq!(c.island.dodge, Dodge::Slim);
+        assert_eq!(c.island.hover_delay_ms, 300);
+        assert_eq!(c.island.collapse_delay_ms, 1000);
     }
 
     #[test]
@@ -801,12 +817,12 @@ speed = \"quick\"
     }
 
     #[test]
-    fn island_defaults_include_hover_dwell_and_hide_dodge() {
+    fn island_defaults_include_hover_dwell_and_slim_dodge() {
         let i = parse("").unwrap().island;
-        assert_eq!(i.hover_delay_ms, 250);
-        assert_eq!(i.dodge, Dodge::Hide);
+        assert_eq!(i.hover_delay_ms, 300);
+        assert_eq!(i.dodge, Dodge::Slim);
         assert_eq!((i.slim_w, i.slim_h), (120.0, 6.0));
-        assert_eq!(parse("[island]\ndodge = \"slim\"").unwrap().island.dodge, Dodge::Slim);
+        assert_eq!(parse("[island]\ndodge = \"hide\"").unwrap().island.dodge, Dodge::Hide);
         assert_eq!(parse("[island]\ndodge = \"off\"").unwrap().island.dodge, Dodge::Off);
     }
 

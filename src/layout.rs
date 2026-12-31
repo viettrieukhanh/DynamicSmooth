@@ -232,7 +232,8 @@ mod tests {
     fn the_idle_island_is_never_larger_than_the_closed_one() {
         let floating = IslandCfg { shape: Shape::Floating, ..IslandCfg::default() };
         assert_eq!(island_size_dip(&floating, SizeClass::Idle), (196.0, 30.0));
-        assert_eq!(island_size_dip(&IslandCfg::default(), SizeClass::Idle), (200.0, 30.0));
+        let hanging = IslandCfg { shape: Shape::Hanging, ..IslandCfg::default() };
+        assert_eq!(island_size_dip(&hanging, SizeClass::Idle), (220.0, 30.0));
         let small = IslandCfg { collapsed_w: 140.0, collapsed_h: 26.0, ..floating };
         assert_eq!(island_size_dip(&small, SizeClass::Idle), (140.0, 26.0));
     }
@@ -251,8 +252,8 @@ mod tests {
         let m = RectI { left: 0, top: 0, right: 2560, bottom: 1600 };
         let cfg = IslandCfg { shape: Shape::Floating, ..Default::default() };
         let r = island_rect(m, 1.5, &cfg, SizeClass::Collapsed);
-        assert_eq!((r.width(), r.height(), r.top), (300, 51, 12));
-        assert_eq!(r.left, (2560 - 300) / 2);
+        assert_eq!((r.width(), r.height(), r.top), (480, 66, 3));
+        assert_eq!(r.left, (2560 - 480) / 2);
     }
 
     #[test]
@@ -261,25 +262,26 @@ mod tests {
         let cfg = IslandCfg { shape: Shape::Hanging, ..Default::default() };
         let r = island_rect(m, 1.0, &cfg, SizeClass::Expanded);
         assert_eq!(r.top, -200);
-        assert_eq!(r.left, -1920 + (1920 - 560) / 2);
+        assert_eq!(r.left, -1920 + (1920 - 600) / 2);
     }
 
     #[test]
     fn popups_are_smaller_than_the_open_island_and_a_level_smallest() {
-        let cfg = IslandCfg { shape: Shape::Floating, ..IslandCfg::default() };
+        let cfg = IslandCfg::default();
         assert_eq!(island_size_dip(&cfg, SizeClass::Level), (264.0, 44.0));
         assert_eq!(island_size_dip(&cfg, SizeClass::Popup), (380.0, 60.0));
         // A hanging notch's shoulders come on top.
-        assert_eq!(island_size_dip(&IslandCfg::default(), SizeClass::Level).0, 288.0);
+        let hanging = IslandCfg { shape: Shape::Hanging, ..IslandCfg::default() };
+        assert_eq!(island_size_dip(&hanging, SizeClass::Level).0, 288.0);
     }
 
     #[test]
     fn radius_scales_and_never_exceeds_half_height() {
         let cfg = IslandCfg::default();
-        assert_eq!(corner_radius(&cfg, SizeClass::Collapsed, 2.0), 34.0);
-        assert_eq!(corner_radius(&cfg, SizeClass::Popup, 1.0), 28.0);
+        assert_eq!(corner_radius(&cfg, SizeClass::Collapsed, 2.0), 40.0);
+        assert_eq!(corner_radius(&cfg, SizeClass::Popup, 1.0), 24.0);
         let tall = IslandCfg { radius_collapsed: 99.0, ..Default::default() };
-        assert_eq!(corner_radius(&tall, SizeClass::Collapsed, 1.0), 17.0);
+        assert_eq!(corner_radius(&tall, SizeClass::Collapsed, 1.0), 22.0);
     }
 
     #[test]
@@ -314,8 +316,8 @@ mod tests {
     }
 
     #[test]
-    fn default_shape_is_the_hanging_notch() {
-        assert_eq!(IslandCfg::default().shape, Shape::Hanging);
+    fn default_shape_is_floating_glass_pill() {
+        assert_eq!(IslandCfg::default().shape, Shape::Floating);
     }
 
     #[test]

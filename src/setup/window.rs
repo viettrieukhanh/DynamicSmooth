@@ -31,7 +31,7 @@ use crate::render::device::RenderDevice;
 use crate::settings::window::{aurora, glass, raise, switch};
 use crate::ui::painter::{Align, Painter, TextCache, TextStyle, draw_on};
 
-const CLASS: PCWSTR = w!("PixelPerchSetup");
+const CLASS: PCWSTR = w!("VellunSetup");
 const W: f32 = 520.0;
 const H: f32 = 372.0;
 const PAD: f32 = 28.0;
@@ -490,7 +490,7 @@ mod tests {
     /// Run with NP_SHOTS set to look at them.
     #[test]
     fn each_page_offers_what_can_be_done() {
-        let dir = PathBuf::from(r"C:\Users\You\AppData\Local\Programs\PixelPerch");
+        let dir = PathBuf::from(r"C:\Users\You\AppData\Local\Programs\Vellun");
         assert_eq!(hits("setup-install", &Page::Install { dir: dir.clone(), notifications: true }), [Hit::Folder, Hit::Switch, Hit::Main]);
         assert_eq!(hits("setup-remove", &Page::remove(dir)), [Hit::Switch, Hit::Main]);
         assert_eq!(hits("setup-busy", &Page::Busy("Đang cài đặt…")), []);

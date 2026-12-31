@@ -31,7 +31,7 @@ use crate::render::device::RenderDevice;
 use crate::render::island::IslandVisual;
 use crate::ui::painter::{Align, TextCache, TextStyle, draw_on};
 
-pub const CLASS: PCWSTR = w!("PixelPerchPeek");
+pub const CLASS: PCWSTR = w!("VellunPeek");
 
 /// Sizes (DIP): the popup's padding, a card's padding, its title row, its
 /// picture's box, the gap between cards, and the gap from the dock.
@@ -146,7 +146,7 @@ pub struct GhostOutline {
 impl GhostOutline {
     pub fn new(accent: Rgba) -> Option<Self> {
         static ONCE: Once = Once::new();
-        const GHOST_CLASS: PCWSTR = w!("PixelPerchGhost");
+        const GHOST_CLASS: PCWSTR = w!("VellunGhost");
         ONCE.call_once(|| unsafe {
             if let Ok(instance) = GetModuleHandleW(None) {
                 let wc = WNDCLASSEXW {
@@ -341,7 +341,7 @@ impl Peek {
         let rect = geometry::beside(of.anchor, w, h, of.monitor.rect, (DOCK_GAP * s).round() as i32, of.side);
         let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
         let hwnd = unsafe {
-            CreateWindowExW(ex, CLASS, w!("PixelPerch previews"), WS_POPUP, rect.left, rect.top, w, h, None, None, Some(GetModuleHandleW(None)?.into()), None)?
+            CreateWindowExW(ex, CLASS, w!("Vellun previews"), WS_POPUP, rect.left, rect.top, w, h, None, None, Some(GetModuleHandleW(None)?.into()), None)?
         };
         let built = (|| {
             let on = BOOL(1);

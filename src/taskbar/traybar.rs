@@ -58,7 +58,7 @@ pub fn is_protected_tray_exe(path: &str) -> bool {
             | "shellexperiencehost.exe"
             | "startmenuexperiencehost.exe"
             | "textinputhost.exe"
-            | "pixelperch.exe"
+            | "vellun.exe"
     )
 }
 
@@ -402,7 +402,7 @@ mod tests {
         assert!(is_protected_tray_exe(""));
         assert!(is_protected_tray_exe(r"C:\Windows\explorer.exe"));
         assert!(is_protected_tray_exe(r"C:\Windows\System32\svchost.exe"));
-        assert!(is_protected_tray_exe(r"D:\DynamicPC\PixelPerch\app\pixelperch.exe"));
+        assert!(is_protected_tray_exe(r"D:\DynamicPC\Vellun\app\vellun.exe"));
         assert!(!is_protected_tray_exe(r"C:\Users\me\AppData\Local\Discord\Discord.exe"));
     }
 }

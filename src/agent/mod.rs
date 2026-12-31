@@ -1,7 +1,7 @@
 //! Antigravity agent activity, quota monitor, and session token tracker.
 //!
 //! - Lifecycle hooks (`SessionStart`, `PreInvocation`, `PostInvocation`,
-//!   `PostToolUse`, `Stop`) invoke `pixelperch.exe --agent-hook` with JSON on
+//!   `PostToolUse`, `Stop`) invoke `vellun.exe --agent-hook` with JSON on
 //!   stdin. `PreToolUse` (mutating tools only) bridges to the running island
 //!   via Named Pipe so the user can approve or deny directly; if Vellun
 //!   is closed, hidden, busy, or times out, it replies `{"decision":"allow"}`
@@ -35,7 +35,7 @@ use crate::window::overlay::CLASS_NAME;
 const MAX_SESSIONS: usize = 8;
 const MAX_STDIN_BYTES: u64 = 1024 * 1024;
 const MAX_TRANSCRIPT_CHUNK: usize = 4 * 1024 * 1024;
-const HOOK_KEY: &str = "pixelperch-agent";
+const HOOK_KEY: &str = "vellun-agent";
 const MIN_AGY_VERSION: (u32, u32, u32) = (1, 5, 22);
 /// A working session with no hook activity for this long is treated as idle.
 pub const STALE_WORKING_MS: i64 = 5 * 60 * 1000;
@@ -228,7 +228,7 @@ impl Drop for MutexGuard {
 
 fn lock_store() -> Option<MutexGuard> {
     unsafe {
-        let h = CreateMutexW(None, false, w!("Local\\PixelPerch.AgentStore")).ok()?;
+        let h = CreateMutexW(None, false, w!("Local\\Vellun.AgentStore")).ok()?;
         let _ = WaitForSingleObject(h, 2000);
         Some(MutexGuard(h))
     }
@@ -696,7 +696,7 @@ pub fn apply_hook(store: &mut AgentStore, payload: &HookPayload, now_ms: i64, da
     true
 }
 
-/// Entry point when started as `pixelperch.exe --agent-hook`.
+/// Entry point when started as `vellun.exe --agent-hook`.
 pub fn run_hook() -> i32 {
     let mut input = String::new();
     let _ = std::io::stdin().take(MAX_STDIN_BYTES).read_to_string(&mut input);
@@ -768,7 +768,7 @@ fn write_plain(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-/// Inserts or removes `"pixelperch-agent"` in `hooks.json`, keeping other keys.
+/// Inserts or removes `"vellun-agent"` in `hooks.json`, keeping other keys.
 pub fn update_hooks_json(raw: &str, exe: Option<&str>, enable: bool) -> Result<String, String> {
     let trimmed = raw.trim();
     let mut root: serde_json::Map<String, serde_json::Value> = if trimmed.is_empty() {
@@ -783,7 +783,7 @@ pub fn update_hooks_json(raw: &str, exe: Option<&str>, enable: bool) -> Result<S
     if !enable {
         root.remove(HOOK_KEY);
     } else {
-        let exe = exe.ok_or_else(|| "Thiếu đường dẫn pixelperch.exe".to_string())?;
+        let exe = exe.ok_or_else(|| "Thiếu đường dẫn vellun.exe".to_string())?;
         let cmd = format!("\"{exe}\" --agent-hook");
         let handler = serde_json::json!([{ "type": "command", "command": cmd, "timeout": 5 }]);
         let approve_handler = serde_json::json!([{ "type": "command", "command": cmd, "timeout": approval::HOOK_TIMEOUT_SECS }]);
@@ -884,7 +884,7 @@ mod tests {
     #[test]
     fn hooks_json_merges_and_removes_cleanly() {
         let initial = r#"{"other-hook": {"enabled": false}}"#;
-        let added = update_hooks_json(initial, Some(r"C:\App\pixelperch.exe"), true).unwrap();
+        let added = update_hooks_json(initial, Some(r"C:\App\vellun.exe"), true).unwrap();
         let v: serde_json::Value = serde_json::from_str(&added).unwrap();
         assert!(v.get("other-hook").is_some());
         let entry = v.get(HOOK_KEY).unwrap();

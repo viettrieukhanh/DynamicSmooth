@@ -25,7 +25,7 @@ use crate::render::image::upload_pbgra;
 use crate::render::island::IslandVisual;
 use crate::ui::painter::{Align, TextCache, TextStyle, draw_on};
 
-const CLASS: PCWSTR = w!("PixelPerchPicker");
+const CLASS: PCWSTR = w!("VellunPicker");
 const HINT: &str = "Kéo để chọn vùng, hoặc bấm vào cửa sổ  ·  Enter chụp toàn màn  ·  Esc hủy";
 
 /// Less movement than this (px) is a click, not an area.

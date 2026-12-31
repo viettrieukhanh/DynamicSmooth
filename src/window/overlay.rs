@@ -21,7 +21,7 @@ use windows::core::{PCWSTR, Result, w};
 use crate::app::App;
 use crate::events::{WM_APP_EVENT, WM_APP_QUIT};
 
-pub const CLASS_NAME: PCWSTR = w!("PixelPerchOverlay");
+pub const CLASS_NAME: PCWSTR = w!("VellunOverlay");
 static ALLOW_CLICK_ACTIVATE: AtomicBool = AtomicBool::new(false);
 
 pub fn set_allow_click_activate(allow: bool) {

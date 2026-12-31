@@ -19,14 +19,14 @@ use crate::events::WM_APP_QUIT;
 use crate::log;
 use crate::window::overlay::CLASS_NAME;
 
-pub const EXE: &str = "pixelperch.exe";
-const NEW: &str = "pixelperch.new";
+pub const EXE: &str = "vellun.exe";
+const NEW: &str = "vellun.new";
 /// What an update took the place of.
-const OLD: &str = "pixelperch.old";
-const NAME: &str = "PixelPerch";
+const OLD: &str = "vellun.old";
+const NAME: &str = "Vellun";
 const DISPLAY_NAME: &str = "Vellun";
 /// How Windows' list of apps knows it.
-const APPS_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PixelPerch");
+const APPS_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Vellun");
 /// The app has this long to end by itself.
 const ENDING: Duration = Duration::from_secs(10);
 
@@ -49,7 +49,7 @@ fn installed() -> Option<PathBuf> {
 }
 
 pub fn default_dir() -> PathBuf {
-    let usual = || known(&FOLDERID_LocalAppData).unwrap_or_else(|| PathBuf::from(r"C:\")).join(r"Programs\PixelPerch");
+    let usual = || known(&FOLDERID_LocalAppData).unwrap_or_else(|| PathBuf::from(r"C:\")).join(r"Programs\Vellun");
     installed().filter(|d| d.is_absolute()).unwrap_or_else(usual)
 }
 
@@ -291,7 +291,7 @@ fn shortcut(dir: &Path) -> windows::core::Result<()> {
 pub fn leave_and_uninstall() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = exe.parent().ok_or("no folder")?;
-    let copy = std::env::temp_dir().join("PixelPerch-Uninstall.exe");
+    let copy = std::env::temp_dir().join("Vellun-Uninstall.exe");
     std::fs::write(&copy, this_as(false)?).map_err(|e| e.to_string())?;
     start_setup(&copy, super::UNINSTALL_FROM, dir)
 }
@@ -360,9 +360,9 @@ mod tests {
 
     #[test]
     fn it_gets_a_folder_of_its_own() {
-        assert_eq!(folder_in(Path::new(r"D:\Apps")), Path::new(r"D:\Apps\PixelPerch"));
-        assert_eq!(folder_in(Path::new(r"D:\")), Path::new(r"D:\PixelPerch"));
-        assert_eq!(folder_in(Path::new(r"D:\Apps\pixelperch")), Path::new(r"D:\Apps\pixelperch"));
+        assert_eq!(folder_in(Path::new(r"D:\Apps")), Path::new(r"D:\Apps\Vellun"));
+        assert_eq!(folder_in(Path::new(r"D:\")), Path::new(r"D:\Vellun"));
+        assert_eq!(folder_in(Path::new(r"D:\Apps\vellun")), Path::new(r"D:\Apps\vellun"));
         let d = folder("own");
         std::fs::write(d.join(EXE), "x").unwrap();
         assert_eq!(folder_in(&d), d);
@@ -377,13 +377,13 @@ mod tests {
     fn a_folder_it_cant_be_in_shows_before_anything_is_closed() {
         let d = folder("unfit");
         std::fs::write(d.join("file"), "x").unwrap();
-        assert!(stage(b"one", &d.join("file").join("PixelPerch")).is_err());
+        assert!(stage(b"one", &d.join("file").join("Vellun")).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
     fn a_new_version_takes_the_place_and_settings_stay() {
-        let d = folder("put").join("PixelPerch");
+        let d = folder("put").join("Vellun");
         put(b"one", &d).unwrap();
         std::fs::create_dir_all(d.join("data")).unwrap();
         std::fs::write(d.join("data").join("config.toml"), "theme").unwrap();

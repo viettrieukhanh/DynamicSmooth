@@ -15,13 +15,13 @@ pub const IGNORED_CLASSES: [&str; 12] = [
     // Start, Search and Windows' other panels (Store apps' windows are
     // ApplicationFrameWindow).
     "Windows.UI.Core.CoreWindow",
-    "PixelPerchBar",
-    "PixelPerchFlyout",
-    "PixelPerchTip",
-    "PixelPerchPeek",
-    "PixelPerchOverlay",
-    "PixelPerchShadow",
-    "PixelPerchGhost",
+    "VellunBar",
+    "VellunFlyout",
+    "VellunTip",
+    "VellunPeek",
+    "VellunOverlay",
+    "VellunShadow",
+    "VellunGhost",
 ];
 
 /// What the taskbar rules need to know about a window.

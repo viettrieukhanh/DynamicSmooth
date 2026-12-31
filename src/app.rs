@@ -2723,7 +2723,7 @@ fn choose_monitor(cfg: &Config) -> Option<MonitorInfo> {
 fn open_settings_file() {
     let path = config::config_path();
     if !path.exists() {
-        let _ = std::fs::write(&path, "# Cài đặt PixelPerch. Để trống = dùng mặc định.\n");
+        let _ = std::fs::write(&path, "# Cài đặt Vellun. Để trống = dùng mặc định.\n");
     }
     unsafe {
         ShellExecuteW(None, w!("open"), &HSTRING::from(path.as_os_str()), None, None, SW_SHOWNORMAL);

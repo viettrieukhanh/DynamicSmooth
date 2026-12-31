@@ -29,7 +29,7 @@ jobs:
         run: |
           $tag = $env:GITHUB_REF_NAME
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item -Force target\release\pixelperch.exe dist\Vellun-Setup.exe
+          Copy-Item -Force target\release\vellun.exe dist\Vellun-Setup.exe
           $hash = (Get-FileHash -Algorithm SHA256 dist\Vellun-Setup.exe).Hash.ToLower()
           Set-Content -NoNewline -Path dist\Vellun-Setup.exe.sha256 -Value "$hash  Vellun-Setup.exe"
           Compress-Archive -Force -Path dist\Vellun-Setup.exe -DestinationPath "dist\Vellun-$tag-Setup.zip"

@@ -46,7 +46,7 @@ Vellun được xây dựng dựa trên sự kết hợp giữa hai dự án mã
 
 1. Tải `Vellun-Setup.exe` (hoặc giải nén `Vellun-vX.Y.Z-Setup.zip`) ở trang [Releases](https://github.com/viettrieukhanh/Vellun/releases/latest).
 2. Mở tệp cài đặt. Nếu Windows SmartScreen hiện cảnh báo tệp chưa ký số, chọn **More info (Thông tin thêm) → Run anyway (Vẫn chạy)**.
-3. Chọn thư mục cài đặt (mặc định `%LOCALAPPDATA%\Programs\PixelPerch` để tương thích dữ liệu/cập nhật mượt) và bấm **Cài đặt**.
+3. Chọn thư mục cài đặt (mặc định `%LOCALAPPDATA%\Programs\Vellun`) và bấm **Cài đặt**.
 4. **Gỡ cài đặt:** Vào *Windows Settings → Apps → Installed apps → Vellun → Uninstall* (tự động khôi phục lại thanh taskbar Windows gốc).
 
 ## Phím tắt mặc định

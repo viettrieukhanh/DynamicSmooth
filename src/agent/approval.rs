@@ -28,7 +28,7 @@ use windows::core::w;
 
 use crate::events::{AppEvent, EventSender};
 
-const PIPE_NAME: windows::core::PCWSTR = w!(r"\\.\pipe\PixelPerch.AgentApprove");
+const PIPE_NAME: windows::core::PCWSTR = w!(r"\\.\pipe\Vellun.AgentApprove");
 const MAX_REQUEST_BYTES: u64 = 32 * 1024;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -264,7 +264,7 @@ pub fn is_already_granted(tool: &str, args: Option<&serde_json::Value>, workspac
     is_granted_by_settings(&val, tool, args, workspace_paths)
 }
 
-/// Client call executed by `pixelperch.exe --agent-hook`.
+/// Client call executed by `vellun.exe --agent-hook`.
 pub fn request_approval(req: &ApprovalWire) -> ApprovalDecision {
     let pipe = unsafe {
         let mut h = CreateFileW(
@@ -448,7 +448,7 @@ mod tests {
         assert_eq!(w.title, "Duyệt lệnh · 1 lần");
         assert_eq!(w.detail, "cargo test --locked --quiet");
 
-        let file_args = serde_json::json!({ "Path": r"d:\DynamicPC\PixelPerch\src\app.rs" });
+        let file_args = serde_json::json!({ "Path": r"d:\DynamicPC\Vellun\src\app.rs" });
         let wf = summarize_tool_call("edit_file", Some(&file_args));
         assert_eq!(wf.title, "Sửa tệp · 1 lần");
         assert_eq!(wf.detail, "src/app.rs");

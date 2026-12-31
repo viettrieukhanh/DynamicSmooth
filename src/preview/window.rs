@@ -28,7 +28,7 @@ use crate::render::image::upload_pbgra;
 use crate::render::island::IslandVisual;
 use crate::ui::painter::{Align, Painter, TextCache, TextStyle, draw_on};
 
-const CLASS: PCWSTR = w!("PixelPerchPreview");
+const CLASS: PCWSTR = w!("VellunPreview");
 
 /// Sizes in DIP.
 const RADIUS: f32 = 18.0;

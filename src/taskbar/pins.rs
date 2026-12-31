@@ -329,7 +329,7 @@ mod tests {
 
     #[test]
     fn lnk_entries_reads_only_shortcuts_sorted() {
-        let dir = std::env::temp_dir().join("dynamicsmooth_user_pinned_test");
+        let dir = std::env::temp_dir().join("vellun_user_pinned_test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("Zebra.lnk"), b"").unwrap();

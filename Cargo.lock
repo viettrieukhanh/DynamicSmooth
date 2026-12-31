@@ -79,18 +79,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "pixelperch"
-version = "1.2.7"
-dependencies = [
- "embed-resource",
- "serde",
- "serde_json",
- "toml",
- "windows",
- "windows-core",
-]
-
-[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -247,6 +235,18 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "vellun"
+version = "1.2.7"
+dependencies = [
+ "embed-resource",
+ "serde",
+ "serde_json",
+ "toml",
+ "windows",
+ "windows-core",
+]
 
 [[package]]
 name = "vswhom"

@@ -33,7 +33,7 @@ pub fn launch_pid(args: &[String]) -> Option<u32> {
 }
 
 pub fn stop_event_name(pid: u32) -> String {
-    format!("Local\\PixelPerch.WatchdogStop.{pid}")
+    format!("Local\\Vellun.WatchdogStop.{pid}")
 }
 
 /// A running detached watchdog; dropping it signals the stop event so it
@@ -138,7 +138,7 @@ pub fn run(pid: u32) {
     }
 
     if let Some(m) = explorer::read_marker() {
-        log::debug("watchdog: PixelPerch stopped with Windows' taskbar hidden; restoring it");
+        log::debug("watchdog: Vellun stopped with Windows' taskbar hidden; restoring it");
         for attempt in 0..EXPLORER_RETRY_MAX {
             if explorer::explorer_main_tray().is_some() || attempt + 1 == EXPLORER_RETRY_MAX {
                 explorer::restore(&m, &[]);
@@ -161,6 +161,6 @@ mod tests {
         assert_eq!(watchdog_pid(&a(&["x.exe", "--watchdog"])), None);
         assert_eq!(launch_pid(&a(&["x.exe", "--watchdog-launch"])), None);
         assert_eq!(watchdog_pid(&a(&["x.exe", "--settings"])), None);
-        assert_eq!(stop_event_name(42), "Local\\PixelPerch.WatchdogStop.42");
+        assert_eq!(stop_event_name(42), "Local\\Vellun.WatchdogStop.42");
     }
 }

@@ -64,12 +64,12 @@ pub fn ui_thread() -> Result<DispatcherQueueController> {
 }
 
 fn run() -> Result<()> {
-    // `pixelperch.exe --settings` opens the Settings window.
+    // `vellun.exe --settings` opens the Settings window.
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|a| a == "--agent-hook") {
         std::process::exit(agent::run_hook());
     }
-    // `pixelperch.exe --watchdog <pid>` restores Windows' taskbar if that
+    // `vellun.exe --watchdog <pid>` restores Windows' taskbar if that
     // process dies while it is hidden. Not a second instance of the app.
     if let Some(pid) = taskbar::watchdog::launch_pid(&args) {
         taskbar::watchdog::launch(pid);
@@ -86,7 +86,7 @@ fn run() -> Result<()> {
     }
     let settings = args.iter().any(|a| a == "--settings");
     unsafe {
-        let mutex = CreateMutexW(None, true, w!("Local\\PixelPerch.Personal.SingleInstance"))?;
+        let mutex = CreateMutexW(None, true, w!("Local\\Vellun.SingleInstance"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if let Ok(existing) = FindWindowW(window::overlay::CLASS_NAME, None) {
                 let _ = PostMessageW(Some(existing), events::WM_APP_SHOW, WPARAM(settings as usize), LPARAM(0));

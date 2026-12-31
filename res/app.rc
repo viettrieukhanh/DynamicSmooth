@@ -1,6 +1,6 @@
 #define RT_MANIFEST 24
 1 RT_MANIFEST "app.manifest"
-1 ICON "pixelperch.ico"
+1 ICON "vellun.ico"
 
 1 VERSIONINFO
 FILEVERSION 1,2,7,0
@@ -15,9 +15,9 @@ BEGIN
       VALUE "CompanyName", "viettrieukhanh\0"
       VALUE "FileDescription", "Vellun - Liquid Glass Dynamic Island & Dock\0"
       VALUE "FileVersion", "1.2.7\0"
-      VALUE "InternalName", "pixelperch\0"
+      VALUE "InternalName", "vellun\0"
       VALUE "LegalCopyright", "Copyright (c) 2026 Rover1218 (PixelPerch) & viettrieukhanh (Vellun)\0"
-      VALUE "OriginalFilename", "pixelperch.exe\0"
+      VALUE "OriginalFilename", "vellun.exe\0"
       VALUE "ProductName", "Vellun\0"
       VALUE "ProductVersion", "1.2.7\0"
     END

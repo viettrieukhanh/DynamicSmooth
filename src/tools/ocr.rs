@@ -51,7 +51,7 @@ mod tests {
 
     #[test]
     fn cleans_ocr_lines_preserving_order() {
-        let lines = vec!["  Xin chào  ".into(), "".into(), "   ".into(), "DynamicSmooth".into()];
-        assert_eq!(clean_ocr_lines(&lines), "Xin chào\nDynamicSmooth");
+        let lines = vec!["  Xin chào  ".into(), "".into(), "   ".into(), "Vellun".into()];
+        assert_eq!(clean_ocr_lines(&lines), "Xin chào\nVellun");
     }
 }

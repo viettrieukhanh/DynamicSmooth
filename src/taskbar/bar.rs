@@ -45,7 +45,7 @@ use crate::render::island::IslandVisual;
 use crate::render::shoulder::Edge;
 use crate::ui::painter::{Align, Painter, TextCache, TextStyle, draw_on};
 
-pub const CLASS: PCWSTR = w!("PixelPerchBar");
+pub const CLASS: PCWSTR = w!("VellunBar");
 
 /// The dock's corner radius (DIP).
 const DOCK_RADIUS: f32 = 17.0;

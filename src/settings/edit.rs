@@ -290,7 +290,7 @@ mod tests {
 
     #[test]
     fn export_and_import_round_trip_valid_config() {
-        let dir = std::env::temp_dir().join("dynamicsmooth_settings_rt");
+        let dir = std::env::temp_dir().join("vellun_settings_rt");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("config.toml");
@@ -331,7 +331,7 @@ mod tests {
 
     #[test]
     fn export_to_omits_taskbar_pinned() {
-        let dir = std::env::temp_dir().join("dynamicsmooth_export_no_pins");
+        let dir = std::env::temp_dir().join("vellun_export_no_pins");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("config.toml");
@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn import_rejects_invalid_toml_without_overwriting_destination() {
-        let dir = std::env::temp_dir().join("dynamicsmooth_settings_bad");
+        let dir = std::env::temp_dir().join("vellun_settings_bad");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let bad = dir.join("bad.toml");

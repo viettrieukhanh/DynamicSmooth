@@ -160,9 +160,9 @@ impl Motion {
         self.spring(16.0, 0.96)
     }
 
-    /// Dock rising from a screen edge: snappy with negligible overshoot.
+    /// Dock rising from a screen edge: fast, silky, zero overshoot clipping.
     pub fn dock_in(&self) -> Spring {
-        self.spring(22.0, 0.86)
+        self.spring(24.0, 1.0)
     }
 
     /// Dock tucking back into a screen edge: smooth, zero overshoot.

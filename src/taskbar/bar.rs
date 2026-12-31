@@ -218,6 +218,8 @@ pub struct Bar {
     pub hiding: Hiding,
     /// Sliding into its edge; the window becomes a strip when it ends.
     tucking: bool,
+    /// Sliding out from its edge; `SetWindowRgn` tightens once it settles.
+    rising: bool,
     /// The pointer is pushing against its edge; `TIMER_EDGE` runs.
     pub edge_touched: bool,
     pub side: Side,
@@ -365,6 +367,7 @@ impl Bar {
             clipped: None,
             hiding: Hiding::default(),
             tucking: false,
+            rising: false,
             edge_touched: false,
             side,
             thick,
@@ -445,7 +448,7 @@ impl Bar {
     }
 
     fn clip_islands(&mut self, dock: RectI) {
-        if self.hang.is_some() || self.hiding.place() != Place::Out || self.parts.islands.is_empty() {
+        if self.hang.is_some() || self.hiding.place() != Place::Out || self.rising || self.tucking || self.parts.islands.is_empty() {
             return;
         }
         let panes = self.island_panes(dock, self.rect);
@@ -498,14 +501,14 @@ impl Bar {
     /// edge while the dock is tucked away, and unseen while it is gone.
     fn set_window(&mut self, r: RectI) -> Result<()> {
         let place = self.hiding.place();
-        let r = if place == Place::Tucked { hide::strip_rect(r, self.monitor.rect, STRIP_PX, self.side) } else { r };
+        let r = if place == Place::Tucked && !self.tucking { hide::strip_rect(r, self.monitor.rect, STRIP_PX, self.side) } else { r };
         self.rect = r;
         let show = if place == Place::Gone { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW };
         unsafe { SetWindowPos(self.hwnd, Some(HWND_TOPMOST), r.left, r.top, r.width(), r.height(), SWP_NOACTIVATE | show)? };
         self.clip(None);
         if self.hang.is_none() {
             let pad = self.visual.shadow_reach_px();
-            let show_sh = self.hiding.place() == Place::Out;
+            let show_sh = place == Place::Out || self.tucking;
             let _ = self.visual.sync_shadow(r, self.area.expand(pad), show_sh);
         }
         Ok(())
@@ -566,8 +569,8 @@ impl Bar {
 
     /// From its place to just past its edge (px).
     fn way_out(&self) -> Vector2 {
-        // Short travel (65% of dock footprint) keeps the reveal immediate without feeling distant.
-        let t = ((self.thick + self.gap) * self.monitor.scale * 0.65).ceil();
+        // Full travel (thick + gap) slides cleanly past the actual screen edge.
+        let t = ((self.thick + self.gap) * self.monitor.scale).ceil();
         match self.side {
             Side::Left => Vector2 { x: -t, y: 0.0 },
             Side::Right => Vector2 { x: t, y: 0.0 },
@@ -576,39 +579,64 @@ impl Bar {
         }
     }
 
-    /// Pivot point on the dock's screen-facing edge (window px) for subtle edge scaling.
-    fn edge_center(&self) -> Vector2 {
-        let (w, h) = (self.rect.width() as f32, self.rect.height() as f32);
+    /// Expands `dock` to touch the screen edge so sliding crosses the floating
+    /// gap without being clipped by `HWND` bounds or `SetWindowRgn`.
+    fn slide_bounds(&self, dock: RectI) -> RectI {
         match self.side {
-            Side::Left => Vector2 { x: 0.0, y: h * 0.5 },
-            Side::Right => Vector2 { x: w, y: h * 0.5 },
-            Side::Top => Vector2 { x: w * 0.5, y: 0.0 },
-            Side::Bottom => Vector2 { x: w * 0.5, y: h },
+            Side::Left => RectI { left: self.monitor.rect.left, ..dock },
+            Side::Right => RectI { right: self.monitor.rect.right, ..dock },
+            Side::Top => RectI { top: self.monitor.rect.top, ..dock },
+            Side::Bottom => RectI { bottom: self.monitor.rect.bottom, ..dock },
         }
     }
 
-    /// Back to its full window, the dock itself still past the edge. Draw
-    /// it, then `slide_in`.
+    /// Back to a screen-edge-spanning window while the dock waits past the edge.
+    /// Draw it, then `slide_in`.
     pub fn open_up(&mut self) -> Result<()> {
         self.tucking = false;
-        self.dock.map_or(Ok(()), |d| self.jump_to(d))
+        self.rising = true;
+        let Some(d) = self.dock else { return Ok(()) };
+        let win = self.slide_bounds(d);
+        self.shrinking = false;
+        self.set_window(win)?;
+        self.set_visual_panes(d, false)
     }
 
     pub fn slide_in(&mut self) -> Result<()> {
-        let center = self.edge_center();
-        self.visual.slide(ZERO, 1.0, center, false)
+        self.visual.slide(ZERO, 1.0, true)
+    }
+
+    /// Opens the window to the screen edge before tucking so sliding crosses
+    /// the floating gap without clipping.
+    pub fn prepare_tuck(&mut self) -> Result<()> {
+        self.rising = false;
+        self.tucking = true;
+        let Some(d) = self.dock else { return Ok(()) };
+        let win = self.slide_bounds(d);
+        self.shrinking = false;
+        self.set_window(win)?;
+        self.set_visual_panes(d, false)
     }
 
     /// Off to where `hiding` says, coming from `was`.
     pub fn put_away(&mut self, was: Place) -> Result<()> {
         self.lens = Lens::default();
+        self.rising = false;
         if let Some(rest) = self.rest.filter(|r| self.dock.is_some_and(|d| d != *r)) {
             self.jump_to(rest)?;
         }
         let slides = was == Place::Out && self.hiding.place() == Place::Tucked;
         self.tucking = slides;
-        let center = self.edge_center();
-        self.visual.slide(self.way_out(), 0.0, center, slides)?;
+        if slides
+            && let Some(d) = self.dock
+        {
+            let win = self.slide_bounds(d);
+            if self.rect != win {
+                self.set_window(win)?;
+                self.set_visual_panes(d, false)?;
+            }
+        }
+        self.visual.slide(self.way_out(), 0.0, slides)?;
         match self.dock {
             Some(d) if !slides => self.set_window(d),
             _ => Ok(()),
@@ -659,6 +687,13 @@ impl Bar {
     /// whether it moved (and so needs a redraw).
     pub fn finish_shrink(&mut self, seq: u64) -> Result<bool> {
         if seq != 0 && seq != self.visual.anim_gen() {
+            return Ok(false);
+        }
+        if std::mem::take(&mut self.rising) {
+            if let Some(d) = self.dock {
+                self.jump_to(d)?;
+                return Ok(true);
+            }
             return Ok(false);
         }
         if std::mem::take(&mut self.tucking) {

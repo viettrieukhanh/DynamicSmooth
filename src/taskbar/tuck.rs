@@ -145,6 +145,10 @@ impl Host {
             if self.flyout.as_ref().is_some_and(|f| f.bar == i) {
                 self.close_flyout();
             }
+            if was.place() == Place::Out && next.place() == Place::Tucked {
+                let _ = self.bars[i].prepare_tuck();
+                self.redraw(i);
+            }
             self.bars[i].put_away(was.place())
         };
         if let Err(e) = done {

@@ -111,9 +111,15 @@ fn local_update(s: &mut MediaSnapshot, a: MusicAction, now: u64) {
     }
 }
 
+/// Keeps EQ wave phase wrapped into `[0, 2π)` in `f64` so large `GetTickCount64`
+/// uptimes never quantize when cast to `f32`.
+fn eq_phase(now_ms: u64) -> f32 {
+    ((now_ms as f64 * 0.0065) % std::f64::consts::TAU) as f32
+}
+
 /// Small animated 3-bar equaliser jumping smoothly at 60 fps while playing.
 fn draw_eq(p: &mut Painter, x: f32, cy: f32, now: u64, playing: bool, c: Rgba) {
-    let t = now as f32 * 0.0065;
+    let t = eq_phase(now);
     for i in 0..3 {
         let h = if playing {
             let s = (t + i as f32 * 1.45).sin() * 0.5 + 0.5;
@@ -558,8 +564,8 @@ impl Panel for MusicPanel {
     }
 
     fn tick_ms(&self) -> Option<u32> {
-        let moving = self.snap.as_ref().is_some_and(|s| s.playing && s.duration_ms > 0);
-        let counting = self.snap.as_ref().is_some_and(|s| s.playing && s.duration_ms == 0);
+        let moving = self.snap.as_ref().is_some_and(|s| s.playing);
+        let counting = false;
         let age = self.pressed.map(|(_, at)| now_ms().saturating_sub(at));
         frame_interval(moving, counting, age)
     }
@@ -596,6 +602,16 @@ mod tests {
         assert_eq!(frame_interval(false, false, Some(50)), Some(FRAME_MS));
         assert_eq!(frame_interval(false, true, Some(50)), Some(FRAME_MS));
         assert_eq!(frame_interval(false, false, Some(PRESS_MS + 1)), None);
+    }
+
+    #[test]
+    fn eq_phase_stays_smooth_at_high_uptime() {
+        let thirty_days_ms = 30u64 * 24 * 3600 * 1000;
+        let p0 = eq_phase(thirty_days_ms);
+        let p1 = eq_phase(thirty_days_ms + 16);
+        let p2 = eq_phase(thirty_days_ms + 32);
+        assert!(p0 != p1 && p1 != p2, "16ms ticks must advance phase even after 30 days uptime");
+        assert!((0.0..std::f32::consts::TAU).contains(&p0));
     }
 
     #[test]

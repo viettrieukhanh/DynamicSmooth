@@ -144,6 +144,8 @@ pub struct App {
     polling: bool,
     tracking_leave: bool,
     collapse_pending: bool,
+    /// Last `TIMER_TICK` interval installed so `redraw()` does not reset timer phase every frame.
+    tick_ms_active: std::cell::Cell<Option<u32>>,
     panels: Vec<Box<dyn Panel>>,
     active: usize,
     hits: Vec<HitRegion>,
@@ -354,6 +356,7 @@ impl App {
             polling: false,
             tracking_leave: false,
             collapse_pending: false,
+            tick_ms_active: std::cell::Cell::new(None),
             panels,
             active: 0,
             hits: Vec::new(),
@@ -1450,12 +1453,17 @@ impl App {
     /// Runs the redraw timer only while the open panel needs it, at its rate.
     fn update_tick(&self) {
         let want = if self.size == SizeClass::Expanded { self.panels[self.active].tick_ms() } else { None };
-        unsafe {
-            if let Some(ms) = want {
-                SetTimer(Some(self.hwnd()), TIMER_TICK, ms, None);
-            } else {
-                let _ = KillTimer(Some(self.hwnd()), TIMER_TICK);
+        if want != self.tick_ms_active.get() {
+            unsafe {
+                if let Some(ms) = want {
+                    SetTimer(Some(self.hwnd()), TIMER_TICK, ms, None);
+                } else {
+                    let _ = KillTimer(Some(self.hwnd()), TIMER_TICK);
+                }
             }
+            self.tick_ms_active.set(want);
+        }
+        unsafe {
             if self.size == SizeClass::Idle {
                 SetTimer(Some(self.hwnd()), TIMER_IDLE, clock::delay_now(), None);
             } else {
@@ -1557,6 +1565,7 @@ impl App {
         unsafe {
             let _ = KillTimer(Some(self.hwnd()), TIMER_TICK);
         }
+        self.tick_ms_active.set(None);
         let _ = self.visual.fade_content(0.0, FADE_OUT_MS, 0);
         self.with_active(|p, ctx| p.on_close(ctx));
         if let Some(ep) = &self.edit_proxy {

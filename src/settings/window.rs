@@ -11,6 +11,7 @@ use windows::Foundation::Numerics::Vector2;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{CompositionDrawingSurface, CompositionStretch, SpriteVisual};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::Dwm::{
     DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmExtendFrameIntoClientArea,
     DwmSetWindowAttribute,
@@ -50,6 +51,7 @@ const START_H: f32 = 660.0;
 const MIN_W: f32 = 780.0;
 const MIN_H: f32 = 520.0;
 const SIDEBAR_W: f32 = 232.0;
+const LOGO_PNG: &[u8] = include_bytes!("../../package/content/Assets/logo.png");
 const PAD: f32 = 28.0;
 const TOP: f32 = 78.0;
 const ROW_GAP: f32 = 8.0;
@@ -96,6 +98,7 @@ struct Win {
     pages: Vec<Page>,
     page: usize,
     cfg: Config,
+    logo: Option<ID2D1Bitmap1>,
     hits: Vec<(RectF, Hit)>,
     scroll: f32,
     /// Slider being dragged: (row index, track, value shown).
@@ -243,6 +246,7 @@ impl Win {
         let content = c.CreateSpriteVisual()?;
         root.Children()?.InsertAtTop(&content)?;
         let surface = dev.create_surface(1.0, 1.0)?;
+        let logo = crate::render::image::decode_art(&dev, LOGO_PNG, 128).ok().map(|a| a.bitmap);
         Ok(Win {
             hwnd,
             dev,
@@ -253,6 +257,7 @@ impl Win {
             pages: pages(),
             page: 0,
             cfg: read_config(),
+            logo,
             hits: Vec::new(),
             scroll: 0.0,
             drag: None,
@@ -402,13 +407,14 @@ impl Win {
         p.round_rect(RectF { x: 0.0, y: 0.0, w: SIDEBAR_W, h }, 0.0, if light { Rgba(0xFF, 0xFF, 0xFF, 0x28) } else { Rgba(0x0A, 0x0E, 0x16, 0x38) });
         p.round_rect(RectF { x: SIDEBAR_W - 1.0, y: 14.0, w: 1.0, h: (h - 28.0).max(0.0) }, 0.0, Rgba(fg.0, fg.1, fg.2, 0x12));
 
-        // Signature Vellun glass V squircle logo badge.
-        let badge = RectF { x: 20.0, y: 24.0, w: 36.0, h: 36.0 };
-        p.round_rect(badge, 10.0, Rgba(0x0C, 0x14, 0x24, 0xEE));
-        p.glow_in_round_rect(badge, 10.0, badge.x + 8.0, badge.y + 8.0, 26.0, Rgba(0x2B, 0xE4, 0xEA, 0x55));
-        p.glow_in_round_rect(badge, 10.0, badge.x + 28.0, badge.y + 28.0, 24.0, Rgba(0x7C, 0x4D, 0xFF, 0x48));
-        p.stroke_round_rect_fresnel(badge.inset(0.5), 9.5, 1.0, 0.95);
-        p.text("V", RectF { y: badge.y - 1.0, ..badge }, &TextStyle { size: 19.0, weight: 700, color: WHITE, align: Align::Center, ..TextStyle::default() });
+        // Signature Vellun v5 Liquid Glass icon.
+        let badge = RectF { x: 19.0, y: 21.0, w: 40.0, h: 40.0 };
+        if let Some(bmp) = &self.logo {
+            p.scaled_image(bmp, badge);
+        } else {
+            p.round_rect(badge.inset(2.0), 10.0, Rgba(0x0C, 0x14, 0x24, 0xEE));
+            p.text("V", RectF { y: badge.y - 1.0, ..badge }, &TextStyle { size: 19.0, weight: 700, color: WHITE, align: Align::Center, ..TextStyle::default() });
+        }
 
         p.text("Vellun", RectF { x: 66.0, y: 23.0, w: 148.0, h: 22.0 }, &TextStyle { size: 17.5, weight: 700, color: fg, ..TextStyle::default() });
         p.text(
@@ -427,7 +433,13 @@ impl Win {
                 p.glow(r.x + r.w - 13.0, r.y + r.h * 0.5, 6.5, Rgba(accent.0, accent.1, accent.2, 0x48));
                 p.circle(r.x + r.w - 13.0, r.y + r.h * 0.5, 3.0, accent);
             }
-            p.icon(page.glyph, RectF { x: r.x + 11.0, w: 22.0, ..r }, 14.0, if on { accent } else { sub });
+            let icon_r = RectF { x: r.x + 11.0, w: 22.0, ..r };
+            let icon_c = if on { accent } else { sub };
+            if page.glyph == '\u{E99A}' {
+                p.ai_sparkle(icon_r.x + icon_r.w * 0.5, icon_r.y + icon_r.h * 0.5, 6.2, icon_c);
+            } else {
+                p.icon(page.glyph, icon_r, 14.0, icon_c);
+            }
             let st = TextStyle { size: 12.5, weight: if on { 600 } else { 400 }, color: if on { fg } else { sub }, ..TextStyle::default() };
             p.text(page.title, RectF { x: r.x + 41.0, w: r.w - 60.0, ..r }, &st);
             hits.push((r, Hit::Nav(i)));

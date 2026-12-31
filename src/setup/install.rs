@@ -214,6 +214,7 @@ pub fn update(dir: &Path) -> Result<(), String> {
         // Copies that were only unpacked aren't in Windows' list.
         if installed().is_some_and(|d| d == dir) {
             let _ = list(dir, program.len()).inspect_err(|e| log::debug(&format!("setup: {e}")));
+            let _ = shortcut(dir).inspect_err(|e| log::debug(&format!("setup: no shortcut: {e}")));
         }
         identity::refresh(dir);
         Ok(())
@@ -260,18 +261,27 @@ fn list(dir: &Path, size: usize) -> windows::core::Result<()> {
 }
 
 fn shortcut_file() -> Option<PathBuf> {
+    known(&FOLDERID_Programs).map(|d| d.join("Vellun.lnk"))
+}
+
+fn old_shortcut_file() -> Option<PathBuf> {
     known(&FOLDERID_Programs).map(|d| d.join("PixelPerch.lnk"))
 }
 
 /// In the Start menu. The app has no window to show, so it opens Settings.
 fn shortcut(dir: &Path) -> windows::core::Result<()> {
+    if let Some(old) = old_shortcut_file()
+        && old.is_file()
+    {
+        let _ = std::fs::remove_file(old);
+    }
     let Some(file) = shortcut_file() else { return Ok(()) };
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         link.SetPath(&HSTRING::from(dir.join(EXE).as_path()))?;
         link.SetArguments(w!("--settings"))?;
         link.SetWorkingDirectory(&HSTRING::from(dir))?;
-        link.SetDescription(w!("Thanh nổi Dynamic Island và Dock tiếng Việt"))?;
+        link.SetDescription(w!("Vellun - Thanh nổi Dynamic Island và Dock tiếng Việt"))?;
         link.cast::<IPersistFile>()?.Save(&HSTRING::from(file.as_path()), true)
     }
 }
@@ -309,6 +319,9 @@ pub fn uninstall(dir: &Path, data: bool) -> Result<(), String> {
     }
     if let Some(link) = shortcut_file() {
         let _ = std::fs::remove_file(link);
+    }
+    if let Some(old) = old_shortcut_file() {
+        let _ = std::fs::remove_file(old);
     }
     remove_files(dir, data).map_err(|e| format!("Một số tệp vẫn đang được sử dụng: {e}"))?;
     let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, APPS_KEY) };

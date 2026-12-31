@@ -7,6 +7,7 @@ use windows::Foundation::Numerics::Vector2;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{CompositionDrawingSurface, CompositionStretch, SpriteVisual};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -126,6 +127,7 @@ struct Win {
     surface: CompositionDrawingSurface,
     text: TextCache,
     page: Page,
+    logo: Option<ID2D1Bitmap1>,
     hits: Vec<(RectF, Hit)>,
     scale: f32,
     done: (Sender<Page>, Receiver<Page>),
@@ -258,7 +260,8 @@ impl Win {
         let content = c.CreateSpriteVisual()?;
         target.SetRoot(&content)?;
         let surface = dev.create_surface(1.0, 1.0)?;
-        Ok(Win { hwnd, _target: target, content, surface, dev, text: TextCache::default(), page, hits: Vec::new(), scale, done: channel() })
+        let logo = crate::render::image::decode_art(&dev, crate::settings::window::LOGO_PNG, 128).ok().map(|a| a.bitmap);
+        Ok(Win { hwnd, _target: target, content, surface, dev, text: TextCache::default(), page, logo, hits: Vec::new(), scale, done: channel() })
     }
 
     fn handle(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
@@ -379,7 +382,7 @@ impl Win {
             if !blur {
                 aurora(p, W, H);
             }
-            draw(p, &self.page, &mut hits);
+            draw(p, &self.page, self.logo.as_ref(), &mut hits);
         });
         if let Err(e) = res {
             log::debug(&format!("setup draw failed: {e}"));
@@ -393,8 +396,8 @@ fn theme() -> Theme {
     Theme { text: WHITE, subtext: faint(0x9E), accent: Rgba(accent.0, accent.1, accent.2, 0xFF), ..Theme::default() }
 }
 
-fn draw(p: &mut Painter, page: &Page, hits: &mut Vec<(RectF, Hit)>) {
-    draw_head(p);
+fn draw(p: &mut Painter, page: &Page, logo: Option<&ID2D1Bitmap1>, hits: &mut Vec<(RectF, Hit)>) {
+    draw_head(p, logo);
     let body = RectF { x: PAD, y: 100.0, w: W - 2.0 * PAD, h: H - 100.0 - 76.0 };
     match page {
         Page::Install { dir, notifications } => {
@@ -421,11 +424,14 @@ fn draw(p: &mut Painter, page: &Page, hits: &mut Vec<(RectF, Hit)>) {
     }
 }
 
-fn draw_head(p: &mut Painter) {
-    let accent = p.theme.accent;
-    // A tiny island as the logo.
-    p.round_rect(RectF { x: PAD, y: 38.0, w: 46.0, h: 18.0 }, 9.0, Rgba(0, 0, 0, 0xFF));
-    p.circle(PAD + 37.0, 47.0, 3.4, accent);
+fn draw_head(p: &mut Painter, logo: Option<&ID2D1Bitmap1>) {
+    let badge = RectF { x: PAD, y: 24.0, w: 48.0, h: 48.0 };
+    if let Some(bmp) = logo {
+        p.scaled_image(bmp, badge);
+    } else {
+        p.round_rect(RectF { x: PAD, y: 38.0, w: 46.0, h: 18.0 }, 9.0, Rgba(0, 0, 0, 0xFF));
+        p.circle(PAD + 37.0, 47.0, 3.4, p.theme.accent);
+    }
     let title = TextStyle { size: 22.0, weight: 700, color: WHITE, ..TextStyle::default() };
     p.text("Vellun", RectF { x: PAD + 60.0, y: 26.0, w: 240.0, h: 30.0 }, &title);
     let sub = TextStyle { size: 12.0, color: faint(0x96), ..TextStyle::default() };
@@ -481,7 +487,7 @@ mod tests {
         let mut hits = Vec::new();
         crate::ui::painter::shot::take(name, W as u32, H as u32, |p| {
             aurora(p, W, H);
-            draw(p, page, &mut hits);
+            draw(p, page, None, &mut hits);
         });
         assert!(hits.iter().all(|(r, _)| r.x >= 0.0 && r.x + r.w <= W && r.y + r.h <= H));
         hits.into_iter().map(|(_, h)| h).collect()

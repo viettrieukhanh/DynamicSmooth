@@ -1,6 +1,6 @@
 [package]
 name = "vellun"
-version = "1.2.7"
+version = "1.2.8"
 authors = ["Rover1218", "viettrieukhanh"]
 description = "Vellun — a light Liquid Glass Dynamic Island and dock for Windows 11 (built on PixelPerch & Smooth)"
 license = "MIT"

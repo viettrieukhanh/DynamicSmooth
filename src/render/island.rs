@@ -292,7 +292,7 @@ const POP_OUT_MS: i64 = 120;
 const AT_ONCE: TimeSpan = TimeSpan { duration: 10_000 };
 /// A sliding dock's fade.
 const SLIDE_IN_FADE_MS: i64 = 100;
-const SLIDE_OUT_FADE_MS: i64 = 140;
+const SLIDE_OUT_FADE_MS: i64 = 240;
 
 /// Puts a property somewhere at once. Setting it plainly is ignored while a
 /// spring still moves it, even after `StopAnimation`: it stays wherever the
@@ -1269,14 +1269,24 @@ impl IslandVisual {
         let showing = opacity > 0.5;
         let to = Vector3 { x: by.x, y: by.y, z: 0.0 };
         let sp = if showing { self.motion.dock_in() } else { self.motion.dock_out() };
-        let fade_ms = if showing { SLIDE_IN_FADE_MS } else { SLIDE_OUT_FADE_MS };
+        let fade_anim = if showing {
+            fade(&c, self.motion.pace, opacity, SLIDE_IN_FADE_MS)?
+        } else {
+            // Stay fully visible while gliding into the screen edge; dissolve only at the very end.
+            let a = c.CreateScalarKeyFrameAnimation()?;
+            a.InsertKeyFrame(0.0, 1.0)?;
+            a.InsertKeyFrame(0.75, 1.0)?;
+            a.InsertKeyFrame(1.0, opacity)?;
+            a.SetDuration(TimeSpan { duration: (SLIDE_OUT_FADE_MS as f32 * self.motion.pace) as i64 * 10_000 })?;
+            a
+        };
         if let Some(sh) = &self.shadow {
             let _ = sh.root.StartAnimation(&HSTRING::from("Offset"), &spring3(&c, sp, to, Vector3::default())?);
-            let _ = sh.root.StartAnimation(&HSTRING::from("Opacity"), &fade(&c, self.motion.pace, opacity, fade_ms)?);
+            let _ = sh.root.StartAnimation(&HSTRING::from("Opacity"), &fade_anim);
         }
         let batch = c.CreateScopedBatch(CompositionBatchTypes::Animation)?;
         self.root.StartAnimation(&HSTRING::from("Offset"), &spring3(&c, sp, to, Vector3::default())?)?;
-        self.root.StartAnimation(&HSTRING::from("Opacity"), &fade(&c, self.motion.pace, opacity, fade_ms)?)?;
+        self.root.StartAnimation(&HSTRING::from("Opacity"), &fade_anim)?;
         batch.End()?;
         if notify {
             self.notify_anim_done(&batch, seq)?;

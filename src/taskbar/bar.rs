@@ -607,15 +607,18 @@ impl Bar {
     }
 
     /// Opens the window to the screen edge before tucking so sliding crosses
-    /// the floating gap without clipping.
-    pub fn prepare_tuck(&mut self) -> Result<()> {
+    /// the floating gap without clipping. Returns true when surface origin
+    /// shifted and the caller must redraw before sliding.
+    pub fn prepare_tuck(&mut self) -> Result<bool> {
         self.rising = false;
         self.tucking = true;
-        let Some(d) = self.dock else { return Ok(()) };
+        let Some(d) = self.dock else { return Ok(false) };
         let win = self.slide_bounds(d);
+        let shifted = win.left != d.left || win.top != d.top;
         self.shrinking = false;
         self.set_window(win)?;
-        self.set_visual_panes(d, false)
+        self.set_visual_panes(d, false)?;
+        Ok(shifted)
     }
 
     /// Off to where `hiding` says, coming from `was`.

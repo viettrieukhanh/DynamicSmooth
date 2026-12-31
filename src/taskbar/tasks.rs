@@ -66,9 +66,37 @@ fn same(a: &str, b: &str) -> bool {
     !a.is_empty() && a.to_lowercase() == b.to_lowercase()
 }
 
+fn split_parent_file(path: &str) -> Option<(&str, &str)> {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    let idx = trimmed.rfind(['\\', '/'])?;
+    let (dir, name) = (&trimmed[..idx], &trimmed[idx + 1..]);
+    (!dir.is_empty() && !name.is_empty()).then_some((dir, name))
+}
+
+fn dir_of(path: &str) -> Option<&str> {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    let idx = trimmed.rfind(['\\', '/'])?;
+    (idx > 0).then_some(&trimmed[..idx])
+}
+
+/// Matches exact exe paths or stub launchers whose app runs from one immediate
+/// versioned subfolder (e.g. `Zalo\Zalo.exe` ↔ `Zalo\Zalo-26.12.20\Zalo.exe`).
+fn same_app_exe(pin_exe: &str, win_exe: &str) -> bool {
+    if same(pin_exe, win_exe) {
+        return true;
+    }
+    let (Some((pd, pf)), Some((wd, wf))) = (split_parent_file(pin_exe), split_parent_file(win_exe)) else {
+        return false;
+    };
+    if !same(pf, wf) {
+        return false;
+    }
+    dir_of(wd).is_some_and(|wp| same(wp, pd)) || dir_of(pd).is_some_and(|pp| same(pp, wd))
+}
+
 pub fn matches_pin(w: &TaskWindow, p: &PinKeys) -> bool {
     let by_id = matches!((p.aumid.as_deref(), w.aumid.as_deref()), (Some(a), Some(b)) if same(a, b));
-    by_id || p.exe.as_deref().is_some_and(|e| same(e, &w.exe))
+    by_id || p.exe.as_deref().is_some_and(|e| same_app_exe(e, &w.exe))
 }
 
 /// The group an unpinned window joins.
@@ -456,6 +484,13 @@ mod tests {
         assert!(matches_pin(&w(1, "", Some("Pkg!App")), &PinKeys { aumid: Some("pkg!app".into()), exe: None }));
         assert!(!matches_pin(&w(1, "C:\\X.exe", None), &PinKeys::default()));
         assert!(!matches_pin(&w(1, "", None), &PinKeys { aumid: None, exe: Some(String::new()) }));
+        // Versioned subfolder launcher (e.g. Electron / Squirrel apps like Zalo).
+        assert!(matches_pin(
+            &w(1, r"C:\Users\u\AppData\Local\Programs\Zalo\Zalo-26.12.20\Zalo.exe", None),
+            &pin_exe(r"C:\Users\u\AppData\Local\Programs\Zalo\Zalo.exe"),
+        ));
+        assert!(!matches_pin(&w(1, r"C:\Apps\B\app.exe", None), &pin_exe(r"C:\Apps\A\app.exe")));
+        assert!(!matches_pin(&w(1, r"C:\Apps\Zalo\sub\other.exe", None), &pin_exe(r"C:\Apps\Zalo\Zalo.exe")));
     }
 
     #[test]

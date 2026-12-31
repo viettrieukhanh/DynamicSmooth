@@ -204,12 +204,20 @@ fn link_keys(path: &str) -> PinKeys {
 
 /// What identifies a pin's windows.
 pub fn keys_for(entry: &str) -> PinKeys {
-    match pin_target(entry) {
+    let mut keys = match pin_target(entry) {
         PinTarget::App(id) if id.starts_with('{') => PinKeys { aumid: None, exe: Some(expand_known_folder(&id, known_folder)) },
         PinTarget::App(id) => PinKeys { aumid: Some(id), exe: None },
         PinTarget::Path(p) if p.to_lowercase().ends_with(".lnk") => link_keys(&p),
         PinTarget::Path(p) => PinKeys { aumid: None, exe: Some(p) },
+    };
+    // File Explorer's virtual shortcut omits a target path while running Explorer windows often omit AUMID.
+    if keys.exe.is_none() && keys.aumid.as_deref().is_some_and(|id| id.eq_ignore_ascii_case("Microsoft.Windows.Explorer")) {
+        let windir = std::env::var_os("WINDIR")
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_else(|| r"C:\Windows".into());
+        keys.exe = Some(format!("{}\\explorer.exe", windir.trim_end_matches(['\\', '/'])));
     }
+    keys
 }
 
 /// `PKEY_Link_TargetParsingPath`: the program behind a Start entry.

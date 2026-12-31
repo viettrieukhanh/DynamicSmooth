@@ -20,7 +20,7 @@ pub(super) const TIMER_EDGE: usize = 3;
 pub(super) const TIMER_AWAY: usize = 4;
 /// How long the pointer must push before the dock comes (a pointer only
 /// passing along the edge doesn't call it).
-const EDGE_MS: u32 = 120;
+const EDGE_MS: u32 = 75;
 const AWAY_MS: u32 = 250;
 
 /// The desktop (there are small helper windows of its class too).

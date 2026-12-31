@@ -291,7 +291,9 @@ const POP_OUT_MS: i64 = 120;
 /// The shortest an animation can be.
 const AT_ONCE: TimeSpan = TimeSpan { duration: 10_000 };
 /// A sliding dock's fade.
-const SLIDE_FADE_MS: i64 = 200;
+const SLIDE_IN_FADE_MS: i64 = 110;
+const SLIDE_OUT_FADE_MS: i64 = 150;
+const SLIDE_TUCK_SCALE: f32 = 0.94;
 
 /// Puts a property somewhere at once. Setting it plainly is ignored while a
 /// spring still moves it, even after `StopAnimation`: it stays wherever the
@@ -1259,29 +1261,39 @@ impl IslandVisual {
         self.pulse_rim.StartAnimation(&HSTRING::from("Opacity"), &op)
     }
 
-    /// Springs the whole visual to `by` px from its place, fading to
-    /// `opacity`. With `notify`, `WM_APP_ANIM_DONE` is posted when it
-    /// settles.
-    pub fn slide(&self, by: Vector2, opacity: f32, notify: bool) -> Result<()> {
-        let c = &self.dev_compositor;
+    /// Springs the whole visual to `by` px from its place, scaling subtly from
+    /// `center` and fading to `opacity`. With `notify`, a generation-tagged
+    /// `WM_APP_ANIM_DONE` is posted when it settles.
+    pub fn slide(&mut self, by: Vector2, opacity: f32, center: Vector2, notify: bool) -> Result<()> {
+        let seq = self.next_anim_gen();
+        let c = self.dev_compositor.clone();
+        let showing = opacity > 0.5;
         let to = Vector3 { x: by.x, y: by.y, z: 0.0 };
-        let sp = if opacity > 0.5 { self.motion.panel() } else { self.motion.retreat() };
+        let scale = if showing {
+            Vector3 { x: 1.0, y: 1.0, z: 1.0 }
+        } else {
+            Vector3 { x: SLIDE_TUCK_SCALE, y: SLIDE_TUCK_SCALE, z: 1.0 }
+        };
+        let sp = if showing { self.motion.dock_in() } else { self.motion.dock_out() };
+        let fade_ms = if showing { SLIDE_IN_FADE_MS } else { SLIDE_OUT_FADE_MS };
+        self.root.SetCenterPoint(Vector3 { x: center.x, y: center.y, z: 0.0 })?;
         if let Some(sh) = &self.shadow {
-            let _ = sh.root.StartAnimation(&HSTRING::from("Offset"), &spring3(c, sp, to, Vector3::default())?);
-            let _ = sh.root.StartAnimation(&HSTRING::from("Opacity"), &fade(c, self.motion.pace, opacity, SLIDE_FADE_MS)?);
+            let _ = sh.root.SetCenterPoint(Vector3 {
+                x: center.x + (sh.main_origin.0 - sh.origin.0) as f32,
+                y: center.y + (sh.main_origin.1 - sh.origin.1) as f32,
+                z: 0.0,
+            });
+            let _ = sh.root.StartAnimation(&HSTRING::from("Offset"), &spring3(&c, sp, to, Vector3::default())?);
+            let _ = sh.root.StartAnimation(&HSTRING::from("Scale"), &spring3(&c, sp, scale, Vector3::default())?);
+            let _ = sh.root.StartAnimation(&HSTRING::from("Opacity"), &fade(&c, self.motion.pace, opacity, fade_ms)?);
         }
         let batch = c.CreateScopedBatch(CompositionBatchTypes::Animation)?;
-        self.root.StartAnimation(&HSTRING::from("Offset"), &spring3(c, sp, to, Vector3::default())?)?;
-        self.root.StartAnimation(&HSTRING::from("Opacity"), &fade(c, self.motion.pace, opacity, SLIDE_FADE_MS)?)?;
+        self.root.StartAnimation(&HSTRING::from("Offset"), &spring3(&c, sp, to, Vector3::default())?)?;
+        self.root.StartAnimation(&HSTRING::from("Scale"), &spring3(&c, sp, scale, Vector3::default())?)?;
+        self.root.StartAnimation(&HSTRING::from("Opacity"), &fade(&c, self.motion.pace, opacity, fade_ms)?)?;
         batch.End()?;
         if notify {
-            let hwnd = self.hwnd;
-            batch.Completed(&TypedEventHandler::new(move |_, _| {
-                unsafe {
-                    let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_ANIM_DONE, WPARAM(0), LPARAM(0));
-                }
-                Ok(())
-            }))?;
+            self.notify_anim_done(&batch, seq)?;
         }
         Ok(())
     }

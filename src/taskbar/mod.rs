@@ -138,7 +138,7 @@ enum Deferred {
     Shutdown,
     Clock,
     /// A dock's resize animation ended (its raw HWND).
-    AnimDone(isize),
+    AnimDone(isize, u64),
     /// Windows reported a battery or power source change.
     Battery,
     /// The microphone was muted or unmuted, or is another one now.
@@ -280,7 +280,7 @@ fn run(job: Deferred) {
         Deferred::Displays => slot.iter_mut().for_each(Host::on_displays_changed),
         Deferred::Shutdown => drop(slot.take()),
         Deferred::Clock => slot.iter_mut().for_each(Host::tick),
-        Deferred::AnimDone(key) => slot.iter_mut().for_each(|h| h.on_anim_done(key)),
+        Deferred::AnimDone(key, seq) => slot.iter_mut().for_each(|h| h.on_anim_done(key, seq)),
         Deferred::Battery => slot.iter_mut().for_each(Host::refresh_battery),
         Deferred::Mic => slot.iter_mut().for_each(Host::refresh_mic),
         Deferred::Network(s) => slot.iter_mut().for_each(|h| h.refresh_network(s.clone())),
@@ -372,7 +372,7 @@ pub fn route(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             return Some(LRESULT(0));
         }
         if msg == WM_APP_ANIM_DONE {
-            QUEUE.with_borrow_mut(|q| q.push_back(Deferred::AnimDone(hwnd.0 as isize)));
+            QUEUE.with_borrow_mut(|q| q.push_back(Deferred::AnimDone(hwnd.0 as isize, wp.0 as u64)));
             return Some(LRESULT(0));
         }
         if msg == WM_POWERBROADCAST && wp.0 as u32 == PBT_POWERSETTINGCHANGE {
@@ -980,9 +980,9 @@ impl Host {
     }
 
     /// The window follows a dock that finished shrinking.
-    fn on_anim_done(&mut self, key: isize) {
+    fn on_anim_done(&mut self, key: isize, seq: u64) {
         let Some(i) = self.bars.iter().position(|b| b.hwnd.0 as isize == key) else { return };
-        match self.bars[i].finish_shrink() {
+        match self.bars[i].finish_shrink(seq) {
             Ok(true) => self.redraw(i),
             Ok(false) => {}
             Err(e) => log::debug(&format!("taskbar resize failed: {e}")),
@@ -1131,7 +1131,7 @@ impl Host {
             }
             WM_TIMER if wp.0 == TIMER_CLOCK => self.tick(),
             WM_TIMER if wp.0 == TIMER_FADE => self.drop_faded(),
-            WM_APP_ANIM_DONE => self.on_anim_done(hwnd.0 as isize),
+            WM_APP_ANIM_DONE => self.on_anim_done(hwnd.0 as isize, wp.0 as u64),
             WM_APP_TASKS => self.on_window(wp.0 as isize),
             WM_POWERBROADCAST if wp.0 as u32 == PBT_POWERSETTINGCHANGE => self.refresh_battery(),
 

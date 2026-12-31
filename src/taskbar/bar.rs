@@ -566,12 +566,24 @@ impl Bar {
 
     /// From its place to just past its edge (px).
     fn way_out(&self) -> Vector2 {
-        let t = ((self.thick + self.gap) * self.monitor.scale).ceil();
+        // Short travel (65% of dock footprint) keeps the reveal immediate without feeling distant.
+        let t = ((self.thick + self.gap) * self.monitor.scale * 0.65).ceil();
         match self.side {
             Side::Left => Vector2 { x: -t, y: 0.0 },
             Side::Right => Vector2 { x: t, y: 0.0 },
             Side::Top => Vector2 { x: 0.0, y: -t },
             Side::Bottom => Vector2 { x: 0.0, y: t },
+        }
+    }
+
+    /// Pivot point on the dock's screen-facing edge (window px) for subtle edge scaling.
+    fn edge_center(&self) -> Vector2 {
+        let (w, h) = (self.rect.width() as f32, self.rect.height() as f32);
+        match self.side {
+            Side::Left => Vector2 { x: 0.0, y: h * 0.5 },
+            Side::Right => Vector2 { x: w, y: h * 0.5 },
+            Side::Top => Vector2 { x: w * 0.5, y: 0.0 },
+            Side::Bottom => Vector2 { x: w * 0.5, y: h },
         }
     }
 
@@ -582,8 +594,9 @@ impl Bar {
         self.dock.map_or(Ok(()), |d| self.jump_to(d))
     }
 
-    pub fn slide_in(&self) -> Result<()> {
-        self.visual.slide(ZERO, 1.0, false)
+    pub fn slide_in(&mut self) -> Result<()> {
+        let center = self.edge_center();
+        self.visual.slide(ZERO, 1.0, center, false)
     }
 
     /// Off to where `hiding` says, coming from `was`.
@@ -594,7 +607,8 @@ impl Bar {
         }
         let slides = was == Place::Out && self.hiding.place() == Place::Tucked;
         self.tucking = slides;
-        self.visual.slide(self.way_out(), 0.0, slides)?;
+        let center = self.edge_center();
+        self.visual.slide(self.way_out(), 0.0, center, slides)?;
         match self.dock {
             Some(d) if !slides => self.set_window(d),
             _ => Ok(()),
@@ -643,7 +657,10 @@ impl Bar {
 
     /// After a shrink's animation: the window follows the dock. Returns
     /// whether it moved (and so needs a redraw).
-    pub fn finish_shrink(&mut self) -> Result<bool> {
+    pub fn finish_shrink(&mut self, seq: u64) -> Result<bool> {
+        if seq != 0 && seq != self.visual.anim_gen() {
+            return Ok(false);
+        }
         if std::mem::take(&mut self.tucking) {
             self.shrinking = false;
             return self.dock.map_or(Ok(false), |d| self.jump_to(d).map(|_| false));
